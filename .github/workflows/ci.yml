@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Lint (undefined or duplicated globals across the plain scripts)
+        run: npm run lint
+      - name: Rules, scoring and full computer-played games
+        run: npm run test:sim
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Practice game in a browser (mouse, keyboard, touch, resume)
+        run: npm run test:e2e
+      - name: Four-seat table over a stubbed network
+        run: npm run test:multi
+      - name: Real WebRTC with a local PeerServer and a fake camera
+        run: npm run test:real
