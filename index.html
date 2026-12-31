@@ -2,99 +2,126 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<!-- No inline scripts or handlers anywhere: everything executable is a file in js/. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https://0.peerjs.com wss://0.peerjs.com http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="description" content="Four-player partnership pinochle with live video chat, computer players and customizable house rules. Free, in your browser.">
+<meta name="theme-color" content="#0b241a">
 <title>Pinochle — Card Room</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,600;0,9..144,700;0,9..144,900;1,9..144,500&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 
 <!-- ═══════════════ LOBBY ═══════════════ -->
 <div id="lobby">
-  <div class="lobby-bg-pattern"></div>
+  <div class="lobby-bg-pattern" aria-hidden="true"></div>
 
-  <div class="lobby-hero">
+  <header class="lobby-hero">
     <div class="suit-row" aria-hidden="true"><span>♠</span><span class="red">♥</span><span>♣</span><span class="red">♦</span></div>
     <h1>Pinochle</h1>
     <p class="lobby-sub">A card room for four · single deck · partners</p>
+  </header>
+
+  <!-- A host who refreshed can pick the table back up -->
+  <div class="lobby-banner" id="resume-banner" style="display:none" role="status">
+    <span id="resume-text"></span>
+    <span class="banner-actions">
+      <button class="btn btn-sm" type="button" data-action="resumeHostGame">Resume game</button>
+      <button class="btn btn-sm btn-outline" type="button" data-action="discardHostSave">Discard</button>
+    </span>
+    <span id="resume-status" class="status-line"></span>
+  </div>
+  <!-- A guest who refreshed goes straight back to their chair -->
+  <div class="lobby-banner" id="rejoin-banner" style="display:none" role="status">
+    <span id="rejoin-text"></span>
+    <span class="banner-actions">
+      <button class="btn btn-sm btn-outline" type="button" data-action="cancelRejoin">Cancel</button>
+    </span>
   </div>
 
-  <div class="lobby-panels">
+  <main class="lobby-panels">
     <!-- CREATE -->
-    <div class="panel" id="panel-create">
+    <section class="panel" id="panel-create" aria-labelledby="create-title">
       <div class="panel-header">
-        <span class="panel-num">I</span>
-        <h2>Host a Table</h2>
+        <span class="panel-num" aria-hidden="true">I</span>
+        <h2 id="create-title">Host a Table</h2>
       </div>
-      <label for="host-name">Your name</label>
-      <input type="text" id="host-name" placeholder="Name" maxlength="16" autocomplete="off">
-      <button class="btn" onclick="createRoom()">Create Game</button>
-      <div id="create-status" class="status-line"></div>
+      <div id="create-form" class="panel-form">
+        <label for="host-name">Your name</label>
+        <input type="text" id="host-name" placeholder="Name" maxlength="16" autocomplete="nickname">
+        <button class="btn" type="button" data-action="createRoom">Create Table</button>
+      </div>
+      <div id="create-status" class="status-line" role="status"></div>
       <div id="room-share" style="display:none">
         <div class="divider"></div>
-        <label>Share this code</label>
-        <div id="room-code-display">—</div>
-        <div class="copy-hint">Click to copy the invite link</div>
+        <span class="field-label">Share this code</span>
+        <div id="room-code-display" role="button" tabindex="0"
+             aria-label="Room code. Activate to copy the invite link.">—</div>
+        <div class="copy-hint">Click the code to copy an invite link</div>
         <div class="lobby-player-grid" id="lobby-players-list"></div>
-        <button class="btn btn-start-game" id="start-btn" onclick="hostStartGame()" style="display:none">
-          Deal the Cards &amp; Start Game
+        <button class="btn btn-start-game" type="button" id="start-btn" data-action="hostStartGame" style="display:none">
+          Deal the Cards
         </button>
         <div id="start-hint" class="status-line" style="display:none"></div>
       </div>
-    </div>
+    </section>
 
-    <div class="panel-divider"><span>or</span></div>
+    <div class="panel-divider" aria-hidden="true"><span>or</span></div>
 
     <!-- JOIN -->
-    <div class="panel" id="panel-join">
+    <section class="panel" id="panel-join" aria-labelledby="join-title">
       <div class="panel-header">
-        <span class="panel-num">II</span>
-        <h2>Join a Table</h2>
+        <span class="panel-num" aria-hidden="true">II</span>
+        <h2 id="join-title">Join a Table</h2>
       </div>
-      <label for="join-name">Your name</label>
-      <input type="text" id="join-name" placeholder="Name" maxlength="16" autocomplete="off">
-      <label for="room-input">Room code</label>
-      <input type="text" id="room-input" placeholder="e.g. PINE42" maxlength="8"
-             class="code-input"
-             oninput="this.value=this.value.toUpperCase()"
-             autocomplete="off">
-      <button class="btn btn-outline" onclick="joinRoom()">Join →</button>
-      <div id="join-status" class="status-line"></div>
-    </div>
-  </div>
+      <div id="join-form" class="panel-form">
+        <label for="join-name">Your name</label>
+        <input type="text" id="join-name" placeholder="Name" maxlength="16" autocomplete="nickname">
+        <label for="room-input">Room code</label>
+        <input type="text" id="room-input" class="code-input" placeholder="e.g. K7RMW" maxlength="8"
+               autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <button class="btn btn-outline" type="button" id="join-btn" data-action="joinRoom">Join →</button>
+      </div>
+      <div id="guest-lobby" style="display:none">
+        <span class="field-label">At the table</span>
+        <div class="lobby-player-grid" id="guest-players-list"></div>
+        <button class="btn btn-sm btn-outline" type="button" data-action="leaveTable">Leave table</button>
+      </div>
+      <div id="join-status" class="status-line" role="status"></div>
+    </section>
+  </main>
 
   <!-- PRACTICE VS COMPUTER -->
   <div class="solo-bar">
-    <button class="btn btn-solo" onclick="startPracticeSetup()">🃏 Play vs Computer</button>
-    <span class="solo-hint">No network needed — you play South with a computer partner and opponents</span>
+    <button class="btn btn-solo" type="button" data-action="startPracticeSetup">🃏 Play vs Computer</button>
+    <span class="solo-hint">No network needed — you play with a computer partner against two computer opponents</span>
   </div>
 
-  <!-- PRACTICE START PANEL -->
-  <div class="panel solo-panel" id="solo-start-panel" style="display:none">
+  <section class="panel solo-panel" id="solo-start-panel" style="display:none" aria-labelledby="solo-title">
     <div class="panel-header">
-      <span class="panel-num">♣</span>
-      <h2>Play vs Computer</h2>
+      <span class="panel-num" aria-hidden="true">♣</span>
+      <h2 id="solo-title">Play vs Computer</h2>
     </div>
-    <div class="status-line" style="margin-bottom:0.5rem">
-      You sit South. Ruby (North) is your partner; Ace and Jasper are your opponents.
+    <div class="status-line">
+      Ruby sits across from you as your partner; Ace and Jasper are your opponents.
+      Set any house rules below, then deal.
     </div>
-    <div class="lobby-player-grid">
-      <div class="lobby-player-slot"><span class="slot-pos">south</span><span class="slot-name">You</span></div>
-      <div class="lobby-player-slot"><span class="slot-pos">west</span><span class="slot-name">🤖 Ace</span></div>
-      <div class="lobby-player-slot"><span class="slot-pos">north</span><span class="slot-name">🤖 Ruby</span></div>
-      <div class="lobby-player-slot"><span class="slot-pos">east</span><span class="slot-name">🤖 Jasper</span></div>
-    </div>
-    <button class="btn btn-start-game" onclick="startPracticeGame()">
-      Deal the Cards &amp; Start Game
-    </button>
+    <button class="btn btn-start-game" type="button" data-action="startPracticeGame">Deal the Cards</button>
+    <button class="btn btn-sm btn-outline" type="button" data-action="leaveTable">← Back</button>
+  </section>
+
+  <!-- Camera / mic, available as soon as a table is opened or joined -->
+  <div class="lobby-media" id="lobby-media" style="display:none">
+    <video id="lobby-preview" autoplay playsinline muted aria-label="Your camera preview"></video>
+    <span class="status-line" id="lobby-media-note">Your camera and microphone are shared with this table.</span>
   </div>
 
   <!-- HOUSE RULES -->
   <details class="lobby-accordion" id="house-rules" open>
-    <summary>House Rules <span class="accordion-note">the host sets these before dealing</span></summary>
+    <summary>House Rules <span class="accordion-note" id="house-rules-note">the host sets these before dealing</span></summary>
     <div class="hr-grid">
       <label class="hr-field">
         <span>Game to</span>
@@ -157,197 +184,234 @@
           <option value="false">Scored anyway</option>
         </select>
       </label>
+      <label class="hr-field">
+        <span>Pace</span>
+        <select id="hr-pace">
+          <option value="relaxed">Relaxed</option>
+          <option value="normal" selected>Normal</option>
+          <option value="fast">Fast</option>
+        </select>
+      </label>
     </div>
   </details>
 
-  <!-- rules summary -->
   <details class="lobby-accordion">
     <summary>How Scoring Works</summary>
     <div class="rules-grid">
       <div><strong>Deck</strong> 48 cards — two each of A 10 K Q J 9 in every suit</div>
-      <div><strong>Bidding</strong> Winner names trump and leads the first trick</div>
-      <div><strong>Meld</strong> Run 15 · Aces 10 · Kings 8 · Queens 6 · Jacks 4 · Pinochle 4 (dbl 30) · Royal marriage 4 · Marriage 2 · Dix 1</div>
+      <div><strong>Bidding</strong> The winner names trump and leads the first trick</div>
+      <div><strong>Meld</strong> Run 15 · Aces 10 · Kings 8 · Queens 6 · Jacks 4 · Pinochle 4 · Royal marriage 4 · Marriage 2 · Dix 1</div>
+      <div><strong>Doubles</strong> Double run 150 · Double aces 100 · kings 80 · queens 60 · jacks 40 · Double pinochle 30</div>
       <div><strong>Counters</strong> Each ace, ten and king taken in tricks = 1 point, plus the last-trick bonus</div>
       <div><strong>Making the bid</strong> Score meld + tricks if they reach the bid; otherwise lose the bid</div>
       <div><strong>Bidder goes out</strong> If both teams cross the goal in one hand, the bid team wins</div>
+      <div><strong>Fair play</strong> The host's browser shuffles and referees; every other screen only receives its own cards</div>
     </div>
   </details>
 </div>
 
 <!-- ═══════════════ GAME ═══════════════ -->
 <div id="game">
-
-  <!-- TABLE -->
   <div id="table">
     <div class="table-ring" aria-hidden="true"></div>
 
     <!-- top bar -->
-    <div id="top-bar">
+    <header id="top-bar">
       <div id="score-display">
-        <div class="score-team" id="score-ns-wrap">
-          <span class="score-team-name" id="score-ns-name">NS</span>
-          <span class="score-val" id="score-ns">0</span>
+        <div class="score-team" id="score-us-wrap">
+          <span class="score-team-name" id="score-us-name">Us</span>
+          <span class="score-val" id="score-us">0</span>
         </div>
-        <div class="score-sep">·</div>
-        <div class="score-team" id="score-ew-wrap">
-          <span class="score-team-name" id="score-ew-name">EW</span>
-          <span class="score-val" id="score-ew">0</span>
+        <div class="score-sep" aria-hidden="true">·</div>
+        <div class="score-team" id="score-them-wrap">
+          <span class="score-team-name" id="score-them-name">Them</span>
+          <span class="score-val" id="score-them">0</span>
         </div>
+        <span class="score-goal" id="score-goal"></span>
       </div>
-      <div id="phase-bar">
-        <span id="phase-label">Bidding</span>
-        <span id="bid-summary"></span>
+      <div id="tracker" role="status"></div>
+      <div id="top-actions">
+        <div id="trump-display" style="display:none"></div>
+        <button class="icon-btn" type="button" id="last-trick-btn" data-action="toggleLastTrick"
+                aria-label="Show the last trick" title="Last trick (L)" disabled>
+          <span aria-hidden="true">↺</span><span class="icon-btn-text">Last trick</span>
+        </button>
+        <button class="icon-btn" type="button" id="menu-btn" data-action="openMenu"
+                aria-label="Menu" title="Menu (M)"><span aria-hidden="true">☰</span></button>
       </div>
-      <div id="trump-display" style="display:none"></div>
-    </div>
+    </header>
 
-    <!-- SEATS -->
+    <!-- SEATS: a name plate, plus a video tile when that player has a camera -->
     <div class="seat" id="seat-north" data-pos="north">
-      <div class="seat-video-wrap">
-        <div class="no-video">♠</div>
-        <video autoplay playsinline></video>
-        <div class="seat-label" id="name-north">—</div>
-      </div>
-      <div class="bid-badge" id="badge-north"></div>
+      <div class="seat-video-wrap"><video autoplay playsinline></video></div>
+      <div class="seat-plate"><span class="seat-name" id="name-north">—</span><span class="seat-chips" id="chips-north"></span></div>
     </div>
     <div class="seat" id="seat-west" data-pos="west">
-      <div class="seat-video-wrap">
-        <div class="no-video">♠</div>
-        <video autoplay playsinline></video>
-        <div class="seat-label" id="name-west">—</div>
-      </div>
-      <div class="bid-badge" id="badge-west"></div>
+      <div class="seat-video-wrap"><video autoplay playsinline></video></div>
+      <div class="seat-plate"><span class="seat-name" id="name-west">—</span><span class="seat-chips" id="chips-west"></span></div>
     </div>
     <div class="seat" id="seat-east" data-pos="east">
-      <div class="seat-video-wrap">
-        <div class="no-video">♠</div>
-        <video autoplay playsinline></video>
-        <div class="seat-label" id="name-east">—</div>
-      </div>
-      <div class="bid-badge" id="badge-east"></div>
+      <div class="seat-video-wrap"><video autoplay playsinline></video></div>
+      <div class="seat-plate"><span class="seat-name" id="name-east">—</span><span class="seat-chips" id="chips-east"></span></div>
     </div>
     <div class="seat" id="seat-south" data-pos="south">
-      <div class="seat-video-wrap" id="local-video-wrap">
-        <div class="no-video" id="local-no-video">♠</div>
-        <video autoplay playsinline muted id="local-video"></video>
-        <div class="seat-label" id="name-south">You</div>
-      </div>
-      <div class="bid-badge" id="badge-south"></div>
+      <div class="seat-video-wrap" id="local-video-wrap"><video autoplay playsinline muted id="local-video"></video></div>
+      <div class="seat-plate"><span class="seat-name" id="name-south">You</span><span class="seat-chips" id="chips-south"></span></div>
     </div>
 
-    <!-- CENTER TRICK ZONE -->
-    <div id="trick-area">
-      <div class="trick-slot" id="trick-north" data-pos="north"></div>
-      <div class="trick-slot" id="trick-west"  data-pos="west"></div>
-      <div class="trick-center">
-        <div id="tricks-taken">
-          <div class="tt-row"><span id="tt-ns-label">NS</span><span id="tt-ns">0</span></div>
-          <div class="tt-sep">tricks</div>
-          <div class="tt-row"><span id="tt-ew-label">EW</span><span id="tt-ew">0</span></div>
-        </div>
-      </div>
-      <div class="trick-slot" id="trick-east"  data-pos="east"></div>
-      <div class="trick-slot" id="trick-south" data-pos="south"></div>
-    </div>
+    <!-- cards live here -->
+    <div id="anim-layer"></div>
 
-    <!-- MY HAND (anchor; cards render on the anim layer) -->
-    <div id="my-hand"></div>
+    <!-- bid dialog / trump picker: sits in the empty trick area, never over your hand -->
+    <div id="action-panel" role="group" aria-label="Your move"></div>
 
-    <!-- ACTION PANEL -->
-    <div id="action-panel"></div>
-
-    <!-- MELD SIDEBAR -->
-    <div id="meld-sidebar" style="display:none">
-      <div class="sidebar-title">Meld</div>
-      <div id="meld-rows"></div>
-    </div>
+    <!-- one line saying whose move it is and what you may play -->
+    <div id="hint-pill" role="status" aria-live="polite"></div>
 
     <!-- PASS PANEL (bidder's partner) -->
-    <div id="pass-panel" style="display:none">
-      <div class="pass-title" id="pass-title">Pass cards to your partner</div>
-      <div id="pass-selected-display"></div>
-      <button class="btn btn-sm" id="pass-confirm-btn" onclick="confirmPass()" disabled>Pass Cards →</button>
+    <div id="pass-panel" class="table-panel" style="display:none" role="group" aria-labelledby="pass-title">
+      <div class="pass-title" id="pass-title"></div>
+      <div id="pass-selected-display" class="selected-display"></div>
+      <button class="btn" type="button" id="pass-confirm-btn" data-action="confirmPass" disabled>Pass Cards →</button>
     </div>
 
     <!-- RETURN PANEL (bidder sends cards back) -->
-    <div id="return-panel" style="display:none">
-      <div class="pass-title" id="return-title">Return cards to your partner</div>
-      <div id="return-selected-display"></div>
-      <button class="btn btn-sm" id="return-confirm-btn" onclick="confirmReturn()" disabled>Return Cards →</button>
+    <div id="return-panel" class="table-panel" style="display:none" role="group" aria-labelledby="return-title">
+      <div class="pass-title" id="return-title"></div>
+      <div id="return-selected-display" class="selected-display"></div>
+      <button class="btn" type="button" id="return-confirm-btn" data-action="confirmReturn" disabled>Return Cards →</button>
     </div>
 
-    <!-- LOG -->
-    <div id="log"></div>
-
-    <!-- CAM CONTROLS -->
-    <div id="cam-controls">
-      <button class="cam-btn" id="mute-btn" onclick="toggleMute()" title="Mute mic">🎤</button>
-      <button class="cam-btn" id="cam-btn" onclick="toggleCam()" title="Toggle camera">📷</button>
+    <!-- LAST TRICK -->
+    <div id="last-trick-panel" class="table-panel" style="display:none" role="dialog" aria-label="Last trick">
+      <div class="pass-title" id="last-trick-title">Last trick</div>
+      <div id="last-trick-cards"></div>
+      <button class="btn btn-sm btn-outline" type="button" data-action="toggleLastTrick">Close</button>
     </div>
 
+    <div id="log" role="log" aria-live="polite" aria-label="Table log"></div>
+    <div id="toast" role="alert"></div>
   </div><!-- end #table -->
 </div><!-- end #game -->
 
-<!-- ═══════ MODALS ═══════ -->
-
-<!-- TRUMP SELECT -->
-<div class="modal" id="trump-modal">
-  <div class="modal-box">
-    <div class="modal-title">Name Trump</div>
-    <p>You won the bid at <strong id="won-bid-amt">—</strong>. Choose the trump suit.</p>
-    <div class="trump-opts">
-      <button class="trump-btn spade"   onclick="selectTrump('S')">♠ Spades</button>
-      <button class="trump-btn heart"   onclick="selectTrump('H')">♥ Hearts</button>
-      <button class="trump-btn diamond" onclick="selectTrump('D')">♦ Diamonds</button>
-      <button class="trump-btn club"    onclick="selectTrump('C')">♣ Clubs</button>
-    </div>
-  </div>
+<!-- CAMERA / MIC (lobby and game, whenever you are at a networked table) -->
+<div id="cam-controls" style="display:none">
+  <button class="cam-btn" type="button" id="mute-btn" data-action="toggleMute" aria-label="Mute microphone" aria-pressed="false">🎤</button>
+  <button class="cam-btn" type="button" id="cam-btn" data-action="toggleCam" aria-label="Turn camera off" aria-pressed="false">📷</button>
 </div>
 
-<!-- MELD REVIEW (after meld phase) -->
-<div class="modal" id="meld-modal">
+<!-- ═══════ MODALS ═══════ -->
+
+<!-- MELD -->
+<div class="modal" id="meld-modal" role="dialog" aria-modal="true" aria-labelledby="meld-title">
   <div class="modal-box wide">
-    <div class="modal-title">Meld Summary</div>
+    <h2 class="modal-title" id="meld-title">Meld</h2>
     <div id="meld-modal-content"></div>
     <div id="meld-modal-note" class="modal-note"></div>
-    <button class="btn" onclick="closeMeldModal()">Begin Play →</button>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="meld-ready-btn" data-action="closeMeldModal">Ready to Play →</button>
+    </div>
   </div>
 </div>
 
 <!-- ROUND OVER -->
-<div class="modal" id="round-modal">
+<div class="modal" id="round-modal" role="dialog" aria-modal="true" aria-labelledby="round-title">
   <div class="modal-box wide">
-    <div class="modal-title" id="round-title">Round Over</div>
+    <h2 class="modal-title" id="round-title">Hand Over</h2>
     <div id="round-content"></div>
     <div class="modal-actions">
-      <button class="btn btn-outline" onclick="showDealReview()">Review Hands 🃏</button>
-      <button class="btn" id="next-round-btn" onclick="nextRound()">Next Round →</button>
+      <button class="btn btn-outline" type="button" data-action="showDealReview">Review Hands</button>
+      <button class="btn btn-outline" type="button" data-action="openScores">Score Sheet</button>
+      <button class="btn" type="button" id="next-round-btn" data-action="nextRound">Next Hand →</button>
     </div>
-    <div id="round-wait-note" class="status-line" style="display:none;margin-top:0.5rem">
-      Waiting for the host to start the next round…
+    <div id="round-wait-note" class="status-line" style="display:none">
+      Waiting for the host to deal the next hand…
     </div>
   </div>
 </div>
 
 <!-- DEAL REVIEW -->
-<div class="modal" id="review-modal">
+<div class="modal" id="review-modal" role="dialog" aria-modal="true" aria-labelledby="review-title">
   <div class="modal-box wide review-box">
-    <div class="modal-title">Deal Review — Round <span id="review-round-num"></span></div>
-    <p class="modal-note" style="margin-bottom:1rem">Original hands as dealt (before passing)</p>
+    <h2 class="modal-title" id="review-title">Hands as Dealt — Hand <span id="review-round-num"></span></h2>
+    <p class="modal-note">The original twelve cards each player was dealt, before any passing</p>
     <div id="review-content"></div>
-    <button class="btn btn-outline" onclick="closeReviewModal()" style="margin-top:1rem">Back</button>
+    <div class="modal-actions">
+      <button class="btn btn-outline" type="button" data-action="closeReviewModal">Back</button>
+    </div>
   </div>
 </div>
 
 <!-- GAME OVER -->
-<div class="modal" id="gameover-modal">
-  <div class="modal-box">
-    <div class="winner-crown">♛</div>
-    <div class="modal-title" id="winner-text">Team Wins!</div>
+<div class="modal" id="gameover-modal" role="dialog" aria-modal="true" aria-labelledby="winner-text">
+  <div class="modal-box wide">
+    <div class="winner-crown" aria-hidden="true">♛</div>
+    <h2 class="modal-title" id="winner-text">Game Over</h2>
     <p id="gameover-msg"></p>
+    <div id="gameover-hand"></div>
     <div class="modal-actions">
-      <button class="btn btn-outline" onclick="showDealReview()">Review Hands 🃏</button>
-      <button class="btn" onclick="location.reload()">New Game</button>
+      <button class="btn btn-outline" type="button" data-action="showDealReview">Review Hands</button>
+      <button class="btn btn-outline" type="button" data-action="openScores">Score Sheet</button>
+      <button class="btn" type="button" id="play-again-btn" data-action="playAgain">Play Again</button>
+      <button class="btn btn-outline" type="button" data-action="leaveTable">Leave Table</button>
+    </div>
+    <div id="gameover-wait-note" class="status-line" style="display:none">
+      The host can start another game at this table.
+    </div>
+  </div>
+</div>
+
+<!-- MENU -->
+<div class="modal" id="menu-modal" role="dialog" aria-modal="true" aria-labelledby="menu-title" data-dismiss="closeMenu">
+  <div class="modal-box">
+    <h2 class="modal-title" id="menu-title">Menu</h2>
+    <div class="menu-list">
+      <button class="menu-item" type="button" data-action="openScores">Score sheet &amp; meld</button>
+      <button class="menu-item" type="button" data-action="openRules">Rules at this table</button>
+      <button class="menu-item" type="button" data-action="toggleLastTrick">Last trick</button>
+      <button class="menu-item" type="button" data-action="openLog">Table log</button>
+      <button class="menu-item" type="button" id="pref-sound" data-action="togglePref" data-arg="sound" aria-pressed="true">Sound</button>
+      <button class="menu-item" type="button" id="pref-fourColor" data-action="togglePref" data-arg="fourColor" aria-pressed="false">Four-colour deck</button>
+      <button class="menu-item" type="button" id="pref-confirmTap" data-action="togglePref" data-arg="confirmTap" aria-pressed="true">Tap twice to play (touch screens)</button>
+      <div id="menu-seats"></div>
+      <button class="menu-item danger" type="button" data-action="leaveTable">Leave table</button>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" type="button" data-action="closeMenu">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- SCORE SHEET -->
+<div class="modal" id="scores-modal" role="dialog" aria-modal="true" aria-labelledby="scores-title" data-dismiss="closeInfo">
+  <div class="modal-box wide">
+    <h2 class="modal-title" id="scores-title">Score Sheet</h2>
+    <div id="scores-content"></div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" type="button" data-action="closeInfo">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- RULES / LOG (shared info dialog) -->
+<div class="modal" id="info-modal" role="dialog" aria-modal="true" aria-labelledby="info-title" data-dismiss="closeInfo">
+  <div class="modal-box wide">
+    <h2 class="modal-title" id="info-title">Rules</h2>
+    <div id="info-content"></div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" type="button" data-action="closeInfo">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- RECONNECTING (guests) -->
+<div class="modal" id="reconnect-overlay" role="alertdialog" aria-modal="true" aria-labelledby="reconnect-text">
+  <div class="modal-box">
+    <div class="spinner" id="reconnect-spinner" aria-hidden="true"></div>
+    <p id="reconnect-text">Reconnecting…</p>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="reconnect-retry" data-action="retryReconnect" style="display:none">Try again</button>
+      <button class="btn btn-outline" type="button" data-action="leaveTable">Leave table</button>
     </div>
   </div>
 </div>
@@ -358,6 +422,7 @@
 <script src="js/bots.js"></script>
 <script src="js/network.js"></script>
 <script src="js/anim.js"></script>
+<script src="js/prefs.js"></script>
 <script src="js/game.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/main.js"></script>

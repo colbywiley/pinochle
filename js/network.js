@@ -1,5 +1,13 @@
 // ══════════════════════════════════════════
-//  network.js — PeerJS mesh + WebRTC video
+//  network.js — PeerJS transport + WebRTC video mesh
+//
+//  • PeerJS is vendored (js/vendor/peerjs.min.js) and loaded only
+//    when a room is created or joined, so "Play vs Computer" works
+//    with no network and no third-party script.
+//  • Both ends of every data connection exchange heartbeats: a
+//    closed tab, a crash or a sleeping laptop is noticed in seconds
+//    even though WebRTC itself never reports it.
+//  • A lost broker connection is repaired automatically.
 // ══════════════════════════════════════════
 
 let peer        = null;
@@ -8,14 +16,18 @@ let localStream = null;
 let mutedAudio  = false;
 let mutedVideo  = false;
 
-// Connection registry: pos -> DataConnection (host) / 'host' -> conn (clients)
+// Connection registry: seat -> DataConnection (host) / 'host' -> conn (clients)
 const dataConns   = {};
 // Video calls: peerId -> MediaConnection
 const videoCalls  = {};
-// Remote streams: absolute pos -> MediaStream
+// Remote streams: peerId -> MediaStream. Keyed by peer, not by seat: seats
+// are swapped, and a seat can be covered by the computer for a moment while
+// its player's picture is still arriving.
 const remoteStreams = {};
 
-const PEER_OPTS = {
+// Self-hosters and tests can point the app at another PeerServer / TURN setup
+// by defining window.PINOCHLE_PEER = { host, port, path, secure, config } before load.
+const PEER_OPTS = Object.assign({
   host: '0.peerjs.com', port: 443, path: '/', secure: true, debug: 0,
   config: { iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -29,9 +41,12 @@ const PEER_OPTS = {
     { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
     { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
   ]}
-};
+}, (typeof window !== 'undefined' && window.PINOCHLE_PEER) || {});
 
-// The seat tiles render at ~160×120 px, so capture small and cap hard:
+const HEARTBEAT_MS = 3000;    // how often each side pings
+const DROP_AFTER_MS = 12000;  // silence longer than this = connection lost
+
+// The seat tiles render small, so capture small and cap hard:
 // full-res defaults would push 1–2.5 Mbps per receiver (×3 in a 4-player
 // mesh) for no visible gain. 320×240@15 capped at 300 kbps looks identical
 // at tile size and cuts upload ~90%.
@@ -46,45 +61,195 @@ const MEDIA_CONSTRAINTS = {
 };
 const MAX_VIDEO_BITRATE = 300_000; // bps per outgoing stream
 
-/** Init PeerJS. With an id (host) — falls back to a random id if taken. */
-function initPeer(id) {
+// ── PeerJS lifecycle ──────────────────────────────────────────
+
+let peerJsLoading = null;
+
+/** Load the vendored PeerJS library on first use */
+function loadPeerJS() {
+  if (typeof Peer !== 'undefined') return Promise.resolve();
+  if (!peerJsLoading) {
+    peerJsLoading = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'js/vendor/peerjs.min.js';
+      s.onload = () => resolve();
+      s.onerror = () => { peerJsLoading = null; reject(new Error('Could not load the networking library')); };
+      document.head.appendChild(s);
+    });
+  }
+  return peerJsLoading;
+}
+
+/** Create a Peer. With an id (host) the promise rejects with
+ *  err.type === 'unavailable-id' if the id is taken. */
+async function initPeer(id) {
+  await loadPeerJS();
   return new Promise((resolve, reject) => {
     const p = id ? new Peer(id, PEER_OPTS) : new Peer(PEER_OPTS);
     let settled = false;
-    p.on('open', rid => { if (!settled) { settled = true; myPeerId = rid; resolve(p); } });
-    p.on('error', err => {
-      if (settled) { console.warn('peer error', err); return; }
+    const timer = setTimeout(() => {
+      if (settled) return;
       settled = true;
-      reject(err);
+      try { p.destroy(); } catch {}
+      reject(Object.assign(new Error('Timed out reaching the connection service'), { type: 'timeout' }));
+    }, 15000);
+    p.on('open', rid => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      myPeerId = rid;
+      resolve(p);
+    });
+    p.on('error', err => {
+      if (!settled) { settled = true; clearTimeout(timer); reject(err); return; }
+      onPeerError(p, err);
+    });
+    // The broker socket dropped (wifi blip, laptop woke up): existing
+    // WebRTC links keep working, but nobody new can reach us until we re-register.
+    p.on('disconnected', () => {
+      if (p !== peer || p.destroyed) return;
+      let tries = 0;
+      const again = () => {
+        if (p !== peer || p.destroyed || !p.disconnected) return;
+        try { p.reconnect(); } catch {}
+        if (++tries < 40) setTimeout(again, Math.min(1500 * tries, 8000));
+      };
+      setTimeout(again, 1000);
     });
   });
 }
 
-/** Acquire camera + microphone (best effort). Falls back to audio-only
- *  when the camera is missing or busy, so voice chat still works. If
- *  permission arrives late, (re)establish calls so peers get our stream. */
-async function startLocalMedia() {
-  try {
-    localStream = await navigator.mediaDevices.getUserMedia(MEDIA_CONSTRAINTS);
-  } catch (e) {
-    console.warn('Camera unavailable, trying audio only:', e);
+/** Errors after the peer is open. 'peer-unavailable' names the peer we
+ *  failed to reach — only a failure to reach the HOST matters to the
+ *  session; a failed video call to another player must not end it. */
+function onPeerError(p, err) {
+  if (p !== peer) return;
+  const type = err && err.type;
+  if (type === 'peer-unavailable') {
+    const msg = String((err && err.message) || '');
+    if (typeof onHostUnreachable === 'function' && roomCode && msg.includes('pinochle-' + roomCode)) {
+      onHostUnreachable();
+    }
+    return;
+  }
+  console.warn('peer error', type, err && err.message);
+}
+
+// ── Messaging ─────────────────────────────────────────────────
+
+/** Send a JSON message to a connection */
+function sendConn(conn, msg) {
+  try { if (conn && conn.open !== false) conn.send(msg); } catch (e) { console.warn('send error', e); }
+}
+
+/** Client sends to host (host processes its own actions locally) */
+function sendToHost(msg) {
+  if (isHost) {
+    onHostReceive(msg, myPos);
+  } else {
+    sendConn(dataConns['host'], msg);
+  }
+}
+
+const connSeen = new WeakMap();   // conn -> time of last message
+
+/** Route incoming data messages. On the host, conn._seat names the sender's
+ *  seat (it is assigned by the host, never taken from the message). */
+function wireDataConn(conn) {
+  connSeen.set(conn, Date.now());
+  conn.on('data', msg => {
+    if (!msg || typeof msg !== 'object') return;
+    connSeen.set(conn, Date.now());
+    if (msg.type === 'ping') { sendConn(conn, { type: 'pong' }); return; }
+    if (msg.type === 'pong') return;
     try {
-      localStream = await navigator.mediaDevices.getUserMedia({ audio: MEDIA_CONSTRAINTS.audio });
+      if (isHost) {
+        if (typeof msg.action === 'string' && conn._seat && dataConns[conn._seat] === conn) {
+          // a seat the computer is covering may only ask for its chair back
+          if (playerMap[conn._seat]?.bot && msg.action !== 'unbench') return;
+          onHostReceive(msg, conn._seat);
+        }
+      } else if (typeof msg.type === 'string' && dataConns['host'] === conn) {
+        onClientReceive(msg);
+      }
+    } catch (e) { console.error('message handling failed', e); }
+  });
+  conn.on('close', () => onConnClosed(conn));
+  conn.on('error', e => console.warn('DataConn error:', e));
+}
+
+// ── Heartbeat ─────────────────────────────────────────────────
+
+let heartbeatTimer = null;
+
+function startHeartbeat() {
+  if (heartbeatTimer) return;
+  heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    for (const conn of Object.values(dataConns)) {
+      if (!conn) continue;
+      sendConn(conn, { type: 'ping' });
+      const seen = connSeen.get(conn) || now;
+      if (now - seen > DROP_AFTER_MS) {
+        // nothing heard for too long — treat it as gone
+        connSeen.set(conn, now);
+        try { conn.close(); } catch {}
+        onConnClosed(conn);
+      }
+    }
+  }, HEARTBEAT_MS);
+}
+
+// ── Local media ───────────────────────────────────────────────
+
+/** Acquire camera + microphone (best effort, never blocks joining).
+ *  Falls back to audio-only when the camera is missing or busy. */
+async function startLocalMedia() {
+  if (localStream || !navigator.mediaDevices) return;
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(MEDIA_CONSTRAINTS);
+  } catch (e) {
+    console.warn('Camera unavailable, trying audio only:', e && e.name);
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: MEDIA_CONSTRAINTS.audio });
     } catch (e2) {
-      console.warn('Media unavailable:', e2);
+      console.warn('Media unavailable:', e2 && e2.name);
       return;
     }
   }
+  localStream = stream;
   for (const t of localStream.getVideoTracks()) {
     try { t.contentHint = 'motion'; } catch {}
   }
-  if (localStream.getVideoTracks().length) {
-    const vid = document.getElementById('local-video');
-    if (vid) { vid.srcObject = localStream; document.getElementById('local-no-video').style.display = 'none'; }
-  } else {
-    document.getElementById('cam-btn')?.classList.add('off');
-  }
+  if (mutedAudio) localStream.getAudioTracks().forEach(t => t.enabled = false);
+  if (mutedVideo) localStream.getVideoTracks().forEach(t => t.enabled = false);
+  const hasVideo = localStream.getVideoTracks().length > 0;
+  const vid = document.getElementById('local-video');
+  if (vid && hasVideo) vid.srcObject = localStream;
+  document.getElementById('local-video-wrap')?.classList.toggle('has-video', hasVideo);
+  const preview = document.getElementById('lobby-preview');
+  if (preview && hasVideo) preview.srcObject = localStream;
+  document.getElementById('lobby-media').style.display = '';
+  document.getElementById('lobby-media').classList.toggle('audio-only', !hasVideo);
+  document.getElementById('lobby-media-note').textContent = hasVideo
+    ? 'Your camera and microphone are shared with everyone at this table.'
+    : 'No camera found — your microphone is shared with everyone at this table.';
+  if (!hasVideo) document.getElementById('cam-btn')?.classList.add('off');
+  document.getElementById('cam-controls').style.display = '';
   connectVideoMesh();
+}
+
+/** Turn the camera and microphone off for good (leaving, failed join) */
+function stopLocalMedia() {
+  if (localStream) localStream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+  localStream = null;
+  for (const id of Object.keys(videoCalls)) { try { videoCalls[id].close(); } catch {} delete videoCalls[id]; }
+  sentStreamTo.clear();
+  const lm = document.getElementById('lobby-media');
+  if (lm) lm.style.display = 'none';
+  const cc = document.getElementById('cam-controls');
+  if (cc) cc.style.display = 'none';
+  document.getElementById('local-video-wrap')?.classList.remove('has-video');
 }
 
 /** Cap the outgoing video bitrate on a call (tiles are tiny — don't
@@ -96,7 +261,8 @@ function tuneCall(call) {
     if (sender.track?.kind !== 'video') continue;
     try {
       const params = sender.getParameters();
-      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      if (!params.encodings || !params.encodings.length) continue;   // not negotiated yet
+      if (params.encodings[0].maxBitrate === MAX_VIDEO_BITRATE) continue;
       params.encodings[0].maxBitrate = MAX_VIDEO_BITRATE;
       params.degradationPreference = 'maintain-framerate';
       sender.setParameters(params).catch(() => {});
@@ -104,52 +270,22 @@ function tuneCall(call) {
   }
 }
 
-/** Re-establish a media call if it drops mid-session (bounded retries) */
-const callRetries = {}; // peerId -> attempt count
-function wireCallLifecycle(call, peerId) {
-  const onDrop = () => {
-    if (call._dropHandled) return;
-    call._dropHandled = true;
-    if (videoCalls[peerId] === call) {
-      delete videoCalls[peerId];
-      sentStreamTo.delete(peerId);
-    }
-    const inRoom = Object.values(playerMap).some(i => i && !i.bot && i.peerId === peerId);
-    if (!inRoom || !peer) return;
-    callRetries[peerId] = (callRetries[peerId] || 0) + 1;
-    if (callRetries[peerId] > 5) return;
-    ensureVideoCall(peerId, 2500);
-  };
-  call.on('close', onDrop);
-  call.on('error', onDrop);
+/** The cap can only be set once the call is negotiated — and a call to a
+ *  player with no camera never fires 'stream' — so apply it when the
+ *  connection comes up, with a few timed attempts as a backstop. */
+function armTune(call) {
+  const go = () => tuneCall(call);
+  try { call.peerConnection?.addEventListener('connectionstatechange', go); } catch {}
+  for (const ms of [800, 2500, 6000, 15000]) setTimeout(go, ms);
 }
 
-/** Send a JSON message to a connection */
-function sendConn(conn, msg) {
-  try { conn.send(msg); } catch(e) { console.warn('send error', e); }
-}
-
-/** Client sends to host (host processes its own actions locally) */
-function sendToHost(msg) {
-  if (isHost) {
-    onHostReceive(msg, myPos);
-  } else {
-    const conn = dataConns['host'];
-    if (conn) sendConn(conn, msg);
-  }
-}
-
-/** Route incoming data messages */
-function wireDataConn(conn, fromLabel) {
-  conn.on('data', msg => {
-    if (isHost) {
-      if (msg && msg.action) onHostReceive(msg, fromLabel || conn._peerLabel);
-    } else {
-      if (msg && msg.type) onClientReceive(msg);
-    }
-  });
-  conn.on('close', () => onConnClosed(fromLabel || conn._peerLabel));
-  conn.on('error', e => console.warn('DataConn error:', e));
+/** A remote picture arrived (or changed) for this peer */
+function onRemoteStream(peerId, stream, call) {
+  callRetries[peerId] = 0;
+  remoteStreams[peerId] = stream;
+  const pos = seatOfPeer(peerId);
+  if (pos) attachVideo(pos, stream);
+  tuneCall(call);
 }
 
 // ── Video mesh ────────────────────────────────────────────────
@@ -160,41 +296,72 @@ function wireDataConn(conn, fromLabel) {
 // everyone's video. Late camera permission re-calls with a stream.
 
 const sentStreamTo = new Set(); // peer ids that have received our stream
+const callRetries  = {};        // peerId -> attempt count
+
+function seatOfPeer(peerId) {
+  for (const [pos, info] of Object.entries(playerMap)) {
+    if (info && !info.bot && info.peerId === peerId) return pos;
+  }
+  return null;
+}
 
 function connectVideoMesh() {
-  if (!peer) return;
+  if (!peer || !localStream) return;
   for (const [pos, info] of Object.entries(playerMap)) {
     if (!info || info.bot || pos === myPos || !info.peerId) continue;
-    if (localStream ? sentStreamTo.has(info.peerId) : true) continue;
+    if (sentStreamTo.has(info.peerId)) continue;
     callPeer(info.peerId, pos);
   }
 }
 
 /** If no call exists with this peer after `delay`, initiate one */
 function ensureVideoCall(peerId, delay = 4000) {
+  if (!peerId) return;
   setTimeout(() => {
     if (!peer || !localStream || sentStreamTo.has(peerId) || videoCalls[peerId]) return;
-    for (const [pos, info] of Object.entries(playerMap)) {
-      if (info && info.peerId === peerId) { callPeer(peerId, pos); return; }
-    }
+    const pos = seatOfPeer(peerId);
+    if (pos) callPeer(peerId, pos);
   }, delay);
+}
+
+/** Re-establish a media call if it drops mid-session (bounded retries) */
+function wireCallLifecycle(call, peerId) {
+  const onDrop = () => {
+    if (call._dropHandled) return;
+    call._dropHandled = true;
+    if (videoCalls[peerId] === call) {
+      delete videoCalls[peerId];
+      sentStreamTo.delete(peerId);
+      delete remoteStreams[peerId];
+      refreshAllVideos();
+    }
+    if (!peer || !seatOfPeer(peerId)) return;
+    callRetries[peerId] = (callRetries[peerId] || 0) + 1;
+    if (callRetries[peerId] > 5) return;
+    ensureVideoCall(peerId, 2500);
+  };
+  call.on('close', onDrop);
+  call.on('error', onDrop);
+}
+
+/** Register a call with a peer, closing any earlier one so streams never pile up */
+function replaceCall(peerId, call) {
+  const old = videoCalls[peerId];
+  videoCalls[peerId] = call;
+  if (old && old !== call) { old._dropHandled = true; try { old.close(); } catch {} }
 }
 
 /** Place a video call to a remote peer (requires a local stream) */
 function callPeer(remotePeerId, remotePos) {
-  if (!localStream || !peer) return;
-  const call = peer.call(remotePeerId, localStream, { metadata: { pos: myPos } });
+  if (!localStream || !peer || peer.destroyed) return;
+  let call = null;
+  try { call = peer.call(remotePeerId, localStream); } catch (e) { console.warn('call failed', e); }
   if (!call) return;
-  videoCalls[remotePeerId] = call;
+  replaceCall(remotePeerId, call);
   sentStreamTo.add(remotePeerId);
-  call.on('stream', stream => {
-    callRetries[remotePeerId] = 0;
-    remoteStreams[remotePos] = stream;
-    attachVideo(remotePos, stream);
-    tuneCall(call);
-  });
+  call.on('stream', stream => onRemoteStream(remotePeerId, stream, call));
   wireCallLifecycle(call, remotePeerId);
-  setTimeout(() => tuneCall(call), 800);
+  armTune(call);
 }
 
 /** Answer an incoming video call — but only from a known room member.
@@ -202,10 +369,7 @@ function callPeer(remotePeerId, remotePos) {
  *  (peer ids are guessable on the public broker; don't stream the
  *  camera to strangers or let a caller claim someone else's seat). */
 function answerCall(call, isRetry) {
-  let fromPos = null;
-  for (const [p, info] of Object.entries(playerMap)) {
-    if (info && info.peerId === call.peer) { fromPos = p; break; }
-  }
+  const fromPos = seatOfPeer(call.peer);
   if (!fromPos) {
     // The player_joined notice may still be in flight — check once more
     if (!isRetry) setTimeout(() => answerCall(call, true), 2000);
@@ -213,50 +377,74 @@ function answerCall(call, isRetry) {
     return;
   }
   call.answer(localStream || undefined);
-  videoCalls[call.peer] = call;
-  call.on('stream', stream => {
-    callRetries[call.peer] = 0;
-    remoteStreams[fromPos] = stream;
-    attachVideo(fromPos, stream);
-    tuneCall(call);
-  });
+  replaceCall(call.peer, call);
+  call.on('stream', stream => onRemoteStream(call.peer, stream, call));
   wireCallLifecycle(call, call.peer);
-  setTimeout(() => tuneCall(call), 800);
+  armTune(call);
 }
 
 /** Attach a remote MediaStream to the correct seat video element */
 function attachVideo(absPos, stream) {
   const seat = document.getElementById('seat-' + absToDisplay(absPos));
   if (!seat) return;
-  const wrap  = seat.querySelector('.seat-video-wrap');
-  const noVid = wrap.querySelector('.no-video');
-  let vid = wrap.querySelector('video');
-  if (!vid) { vid = document.createElement('video'); vid.autoplay=true; vid.playsInline=true; wrap.prepend(vid); }
-  vid.srcObject = stream;
-  // audio-only peers keep the suit placeholder (black tile otherwise)
-  if (noVid) noVid.style.display = stream.getVideoTracks().length ? 'none' : '';
+  const wrap = seat.querySelector('.seat-video-wrap');
+  const vid  = wrap.querySelector('video');
+  if (!vid) return;
+  vid.srcObject = stream;       // carries the audio even when there is no picture
+  // the tile only appears for players who actually send video
+  wrap.classList.toggle('has-video', stream.getVideoTracks().length > 0);
 }
 
-/** Re-attach all video streams (seat rotation happens when myPos is assigned) */
+/** Re-attach every stream to the right tile (seats rotate when myPos is set
+ *  or changes, and tiles are reused across players) */
 function refreshAllVideos() {
-  for (const [pos, stream] of Object.entries(remoteStreams)) attachVideo(pos, stream);
+  for (const disp of ['west', 'north', 'east']) {
+    const wrap = document.querySelector(`#seat-${disp} .seat-video-wrap`);
+    if (!wrap) continue;
+    wrap.querySelector('video').srcObject = null;
+    wrap.classList.remove('has-video');
+  }
+  for (const [pos, info] of Object.entries(playerMap)) {
+    if (pos === myPos || !info || info.bot || !info.peerId) continue;
+    const stream = remoteStreams[info.peerId];
+    if (stream) attachVideo(pos, stream);
+  }
+  schedulePrune();
+}
+
+/** Calls and streams of peers who are no longer at the table are dropped —
+ *  after a grace period, because a seat is briefly "away" while its player
+ *  reconnects to a host that restarted, and their picture is still good. */
+let pruneTimer = null;
+function schedulePrune() {
+  clearTimeout(pruneTimer);
+  pruneTimer = setTimeout(() => {
+    for (const peerId of new Set([...Object.keys(videoCalls), ...Object.keys(remoteStreams)])) {
+      if (seatOfPeer(peerId)) continue;
+      const call = videoCalls[peerId];
+      if (call) { call._dropHandled = true; try { call.close(); } catch {} }
+      delete videoCalls[peerId];
+      delete remoteStreams[peerId];
+      sentStreamTo.delete(peerId);
+      delete callRetries[peerId];
+    }
+  }, 25000);
 }
 
 /** Drop a departed player's stream and restore the seat placeholder */
 function detachVideo(absPos, peerId) {
   if (peerId) {
-    try { videoCalls[peerId]?.close(); } catch {}
+    const call = videoCalls[peerId];
+    if (call) { call._dropHandled = true; try { call.close(); } catch {} }
     delete videoCalls[peerId];
+    delete remoteStreams[peerId];
     sentStreamTo.delete(peerId);
     delete callRetries[peerId];
   }
-  delete remoteStreams[absPos];
-  const seat = document.getElementById('seat-' + absToDisplay(absPos));
-  if (!seat) return;
-  const vid   = seat.querySelector('.seat-video-wrap video');
-  const noVid = seat.querySelector('.no-video');
-  if (vid) vid.srcObject = null;
-  if (noVid) noVid.style.display = '';
+  const wrap = document.querySelector(`#seat-${absToDisplay(absPos)} .seat-video-wrap`);
+  if (!wrap) return;
+  wrap.querySelector('video').srcObject = null;
+  wrap.classList.remove('has-video');
 }
 
 function toggleMute() {
@@ -265,6 +453,8 @@ function toggleMute() {
   const btn = document.getElementById('mute-btn');
   btn.textContent = mutedAudio ? '🔇' : '🎤';
   btn.classList.toggle('off', mutedAudio);
+  btn.setAttribute('aria-pressed', String(mutedAudio));
+  btn.setAttribute('aria-label', mutedAudio ? 'Unmute microphone' : 'Mute microphone');
 }
 
 function toggleCam() {
@@ -273,4 +463,6 @@ function toggleCam() {
   const btn = document.getElementById('cam-btn');
   btn.textContent = mutedVideo ? '📵' : '📷';
   btn.classList.toggle('off', mutedVideo);
+  btn.setAttribute('aria-pressed', String(mutedVideo));
+  btn.setAttribute('aria-label', mutedVideo ? 'Turn camera on' : 'Turn camera off');
 }

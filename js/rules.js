@@ -21,6 +21,7 @@
 //                       heading requirement; 'follow_suit': only follow
 //   • lastTrickBonus  — points for the last trick (1 or 2)
 //   • needTrickToScore— a team with no tricks scores nothing (default on)
+//   • pace            — table tempo for animations and computer players
 // ══════════════════════════════════════════
 
 const POSITIONS = ['south','west','north','east']; // rotation order (clockwise)
@@ -37,6 +38,7 @@ const DEFAULT_RULES = {
   playRules: 'must_head',
   lastTrickBonus: 1,
   needTrickToScore: true,
+  pace: 'normal',          // table tempo: relaxed | normal | fast (not a rule of play)
 };
 
 /** Sanitize a host-supplied rules object down to known values */
@@ -51,6 +53,7 @@ function normalizeRules(r) {
   if (['must_head','must_trump','follow_suit'].includes(r.playRules)) d.playRules = r.playRules;
   if ([1,2].includes(r.lastTrickBonus))          d.lastTrickBonus = r.lastTrickBonus;
   d.needTrickToScore = r.needTrickToScore !== false && r.needTrickToScore !== 'false';
+  if (['relaxed','normal','fast'].includes(r.pace)) d.pace = r.pace;
   return d;
 }
 
@@ -81,11 +84,17 @@ function partnerOf(pos) { return {south:'north',north:'south',east:'west',west:'
 function leftOf(pos)    { return POSITIONS[(POSITIONS.indexOf(pos)+1)%4]; }
 function rightOf(pos)   { return POSITIONS[(POSITIONS.indexOf(pos)+3)%4]; }
 
-/** Create a fresh round state (preserving scores, rules & rotating dealer) */
-function newRound(prevState, rules) {
+/** Create a fresh round state (preserving scores, rules & rotating dealer).
+ *  `opts.redeal` marks a hand that was thrown in without being played: the
+ *  deal passes on but the round number does not advance. */
+function newRound(prevState, rules, opts) {
   const dealer = prevState ? leftOf(prevState.dealer) : 'south';
+  const redeal = !!(opts && opts.redeal && prevState);
   return {
     rules:        prevState ? prevState.rules : normalizeRules(rules),
+    gameId:       prevState ? prevState.gameId : 0,   // set by the host per game
+    dealNum:      prevState ? prevState.dealNum + 1 : 1,   // every deal, incl. thrown-in hands
+    history:      prevState ? prevState.history : [],      // one line per completed hand
     phase:        'bidding',   // bidding|naming_trump|passing|returning|meld|playing|round_over
     dealer,
     hands:        { south:[], west:[], north:[], east:[] },
@@ -101,12 +110,13 @@ function newRound(prevState, rules) {
     trickLeader:  null, // bid winner leads the first trick
     currentTrick: [],
     trickLedSuit: null,
+    trickHistory: [],   // completed tricks this hand: {leader, winner, points, cards:[{seat,card}]}
     tricksWon:    { ns:0, ew:0 },
     trickPts:     { ns:0, ew:0 },
     meld:         { south:0, west:0, north:0, east:0 },
     meldBreak:    { south:[], west:[], north:[], east:[] },
     scores:       prevState ? { ...prevState.scores } : { ns:0, ew:0 },
-    roundNum:     prevState ? prevState.roundNum + 1 : 1,
+    roundNum:     prevState ? prevState.roundNum + (redeal ? 0 : 1) : 1,
     lastRoundResult: null,
     winner:       null,
   };
@@ -138,8 +148,9 @@ function processBid(state, fromPos, amount) {
   const rules   = state.rules;
   const passing = (amount === 0);
 
-  // Stuck dealer can't pass: all others passed and nobody has bid
-  if (passing && rules.stickDealer && fromPos === state.dealer && state.highBid === 0) {
+  // Stuck dealer (all others passed, nobody has bid) takes it at the minimum:
+  // no pass, and no other amount
+  if (amount !== rules.minBid && rules.stickDealer && fromPos === state.dealer && state.highBid === 0) {
     const others = POSITIONS.filter(p => p !== state.dealer);
     if (others.every(p => state.bids[p] === 0)) {
       return { ok:false, error:`Dealer is stuck — must bid ${rules.minBid}` };
@@ -160,7 +171,7 @@ function processBid(state, fromPos, amount) {
   // All four passed (stick-the-dealer off) → throw the hand in
   if (POSITIONS.every(p => state.bids[p] === 0)) {
     state.phase = 'redeal';
-    return { ok:true, redeal:true, log:'All four pass — hand thrown in, next deal' };
+    return { ok:true, redeal:true, log:`{${fromPos}} {passes|pass} — all four passed, so the hand is thrown in` };
   }
 
   // Stick the dealer: everyone else passed, nobody bid, dealer still to act
@@ -172,7 +183,7 @@ function processBid(state, fromPos, amount) {
       state.currentBidder = state.dealer;
       return {
         ok: true,
-        log: `${fromPos} passes — dealer is stuck and must bid ${rules.minBid}`,
+        log: `{${fromPos}} {passes|pass} — {${state.dealer}}, the dealer, {is|are} stuck and must bid ${rules.minBid}`,
         stuckDealer: state.dealer
       };
     }
@@ -184,7 +195,8 @@ function processBid(state, fromPos, amount) {
     state.phase = 'naming_trump';
     return {
       ok: true,
-      log: `${passing ? fromPos+' passes' : fromPos+' bids '+amount} — ${state.highBidder} wins the bid at ${state.highBid}`,
+      log: (passing ? `{${fromPos}} {passes|pass}` : `{${fromPos}} {bids|bid} ${amount}`) +
+           ` — {${state.highBidder}} {wins|win} the bid at ${state.highBid}`,
       biddingDone: true
     };
   }
@@ -194,7 +206,7 @@ function processBid(state, fromPos, amount) {
   while (state.bids[next] === 0) next = leftOf(next);
   state.currentBidder = next;
 
-  return { ok:true, log: passing ? `${fromPos} passes` : `${fromPos} bids ${amount}` };
+  return { ok:true, log: passing ? `{${fromPos}} {passes|pass}` : `{${fromPos}} {bids|bid} ${amount}` };
 }
 
 // ── TRUMP ─────────────────────────────────────────────────────────────────────
@@ -214,7 +226,7 @@ function processTrump(state, fromPos, suit) {
   } else {
     state.phase = 'passing'; // partner now passes cards to the bidder
   }
-  return { ok:true, log:`${fromPos} names ${SUIT_NAME[suit]} trump` };
+  return { ok:true, log:`{${fromPos}} {names|name} ${SUIT_NAME[suit]} trump` };
 }
 
 /** Hands are final — calculate meld for everyone using the named trump */
@@ -274,7 +286,7 @@ function processPass(state, fromPos, cards) {
   }
 
   state.phase = 'returning'; // bidder must now send cards back
-  return { ok:true, log:`${fromPos} passes ${n} cards to ${state.highBidder}` };
+  return { ok:true, log:`{${fromPos}} {passes|pass} ${n} cards to {${state.highBidder}}` };
 }
 
 /**
@@ -302,7 +314,7 @@ function processReturn(state, fromPos, cards) {
 
   computeMelds(state);
   state.phase = 'meld';
-  return { ok:true, log:`${fromPos} returns ${n} cards to ${partner}` };
+  return { ok:true, log:`{${fromPos}} {returns|return} ${n} cards to {${partner}}` };
 }
 
 // ── PLAYING ───────────────────────────────────────────────────────────────────
@@ -310,7 +322,7 @@ function processReturn(state, fromPos, cards) {
 function startPlaying(state) {
   if (state.phase !== 'meld') return { ok:false, error:'Not meld phase' };
   state.phase = 'playing';
-  return { ok:true, log:`Play begins — ${state.trickLeader} leads` };
+  return { ok:true, log:`Play begins — {${state.trickLeader}} {leads|lead}` };
 }
 
 /**
@@ -321,7 +333,7 @@ function processPlayCard(state, fromPos, card) {
   if (!isCardShape(card))        return { ok:false, error:'Invalid card' };
 
   const expectedPlayer = nextToPlay(state);
-  if (expectedPlayer !== fromPos) return { ok:false, error:`It is ${expectedPlayer}'s turn` };
+  if (expectedPlayer !== fromPos) return { ok:false, error:'Not your turn' };
 
   const cardIdx = indexOfCard(state.hands[fromPos], card);
   if (cardIdx === -1) return { ok:false, error:'Card not in hand' };
@@ -339,7 +351,7 @@ function processPlayCard(state, fromPos, card) {
   if (state.currentTrick.length === 4) {
     return resolveTrick(state);
   }
-  return { ok:true, log:`${fromPos} plays ${actualCard.r}${SUIT_SYM[actualCard.s]}` };
+  return { ok:true, log:`{${fromPos}} {plays|play} ${actualCard.r}${SUIT_SYM[actualCard.s]}` };
 }
 
 function nextToPlay(state) {
@@ -414,8 +426,15 @@ function resolveTrick(state) {
   const isLast    = cardsLeft === 0;
   if (isLast) state.trickPts[team] += bonus;
 
-  const trickLog = `${winner} wins the trick` + (pts > 0 ? ` (+${pts})` : '') +
+  const trickLog = `{${winner}} {wins|win} the trick` + (pts > 0 ? ` (+${pts})` : '') +
                    (isLast ? ` and the last-trick bonus (+${bonus})` : '');
+
+  state.trickHistory.push({
+    leader: state.currentTrick[0].seat,
+    winner,
+    points: pts + (isLast ? bonus : 0),
+    cards:  trickSnapshot.cards,
+  });
 
   state.trickLeader  = winner;
   state.currentTrick = [];
@@ -449,6 +468,14 @@ function finishRound(state) {
   else        state.scores[bidTeam] -= state.highBid;  // set back
   state.scores[otherTeam] += enemTotal;
 
+  const delta = { [bidTeam]: bidMet ? bidTotal : -state.highBid, [otherTeam]: enemTotal };
+  state.history = state.history.concat([{
+    roundNum: state.roundNum,
+    bidder: state.highBidder, bid: state.highBid, trump: state.trump, bidMet,
+    delta: { ns: delta.ns, ew: delta.ew },
+    total: { ns: state.scores.ns, ew: state.scores.ew },
+  }]);
+
   state.lastRoundResult = {
     bidTeam, otherTeam, bidMet,
     highBid:      state.highBid,
@@ -463,6 +490,8 @@ function finishRound(state) {
     nsScore: state.scores.ns,
     ewScore: state.scores.ew,
     roundNum: state.roundNum,
+    // both sides at/over the goal: the bid team goes out first, even with fewer points
+    bothOut: state.scores.ns >= rules.goal && state.scores.ew >= rules.goal,
   };
   state.phase = 'round_over';
   return state.lastRoundResult;

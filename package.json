@@ -1,0 +1,20 @@
+{
+  "name": "pinochle",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Four-handed partnership pinochle with video chat — a static, serverless web app",
+  "scripts": {
+    "start": "node tests/serve.mjs",
+    "lint": "eslint js/",
+    "test:sim": "node tests/sim.test.mjs 300",
+    "test:e2e": "node tests/e2e.test.mjs",
+    "test:multi": "node tests/e2e-multi.test.mjs",
+    "test:real": "node tests/e2e-real.test.mjs",
+    "test": "npm run lint && npm run test:sim && npm run test:e2e && npm run test:multi && npm run test:real"
+  },
+  "devDependencies": {
+    "eslint": "^9.39.0",
+    "peer": "^1.0.2",
+    "playwright": "^1.63.0"
+  }
+}

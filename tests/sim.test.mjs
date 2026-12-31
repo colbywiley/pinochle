@@ -20,17 +20,21 @@ const ctx = { console, Math, JSON };
 vm.createContext(ctx);
 vm.runInContext(src, ctx, { filename: 'pinochle-bundle.js' });
 
+// This suite checks rules, invariants and bot legality — not bot strength —
+// so keep the bots' Monte Carlo sampling small (tests/arena.mjs measures strength).
+vm.runInContext('Object.assign(BOT_TUNING, { bidSamples: 3, trumpSamples: 3, passSamples: 6, passEvalBudget: 1500 })', ctx);
+
 // const/let bindings live in the context's global lexical scope, not on the
 // context object — pull them out with a second evaluation in the same context.
 const {
-  SUITS, RANK_ORDER, POSITIONS, MIN_BID, GOAL, POINTS_PER_HAND,
+  SUITS, RANK_ORDER, POSITIONS, MIN_BID, GOAL,
   makeDeck, cardKey, sortHand, calcMeld, newRound, dealCards,
   processBid, processTrump, processPass, processReturn, processPlayCard,
   startPlaying, legalPlays, nextToPlay, checkWinner, beats,
   teamOf, partnerOf, leftOf, botDecide, countPoints,
   DEFAULT_RULES, normalizeRules, describeRules,
 } = vm.runInContext(`({
-  SUITS, RANK_ORDER, POSITIONS, MIN_BID, GOAL, POINTS_PER_HAND,
+  SUITS, RANK_ORDER, POSITIONS, MIN_BID, GOAL,
   makeDeck, cardKey, sortHand, calcMeld, newRound, dealCards,
   processBid, processTrump, processPass, processReturn, processPlayCard,
   startPlaying, legalPlays, nextToPlay, checkWinner, beats,
@@ -199,9 +203,37 @@ function meldOf(cards, trump) { return calcMeld(cards, trump).score; }
   assert(r.ok && r.stuckDealer === 'south', 'dealer is stuck after 3 passes');
   r = processBid(st, 'south', 0);
   assert(!r.ok, 'stuck dealer cannot pass');
+  for (const amount of [24, 26, 30, 400]) {
+    r = processBid(st, 'south', amount);
+    assert(!r.ok && st.highBid === 0, `stuck dealer cannot bid ${amount}: only the minimum`);
+  }
   r = processBid(st, 'south', 25);
   assert(r.ok && r.biddingDone, 'stuck dealer bids 25 and wins');
   assertEq(st.highBidder, 'south', 'stuck dealer is the bidder');
+  assertEq(st.highBid, 25, 'the stuck contract is the minimum');
+
+  // …but a dealer who is not stuck bids freely, and so does everyone with the rule off
+  st = newRound(null); dealCards(st);
+  processBid(st, 'west', 25); processBid(st, 'north', 0); processBid(st, 'east', 0);
+  r = processBid(st, 'south', 31);
+  assert(r.ok && st.highBid === 31, 'a dealer facing a bid may raise to any amount');
+  st = newRound(null, { stickDealer: false }); dealCards(st);
+  processBid(st, 'west', 0); processBid(st, 'north', 0); processBid(st, 'east', 0);
+  r = processBid(st, 'south', 33);
+  assert(r.ok && st.highBid === 33, 'with stick-the-dealer off the dealer may open at any amount');
+
+  // Hands are shown with trump on the right and the colours alternating
+  for (const trump of [null, ...SUITS]) {
+    const hand = makeDeck();
+    sortHand(hand, trump);
+    const order = [...new Set(hand.map(c => c.s))];
+    const red = x => x === 'H' || x === 'D';
+    assert(order.length === 4 && order.every((x, i) => i === 0 || red(x) !== red(order[i - 1])),
+      `sorted hand alternates colours with ${trump || 'no'} trump (${order.join(' ')})`);
+    if (trump) assertEq(order[3], trump, `trump ${trump} sits at the right end`);
+    assert(hand.every((c, i) => i === 0 || c.s !== hand[i - 1].s || RANK_ORDER[c.r] <= RANK_ORDER[hand[i - 1].r]),
+      `ranks run high to low within each suit (${trump || 'no'} trump)`);
+  }
 
   // A player who passed cannot bid again
   st = newRound(null); dealCards(st);
@@ -354,6 +386,129 @@ function biddingWonBy(st, winner, amount) {
 }
 
 // ══════════════════════════════════════════════════════════════
+// 5b. SCORING — exact arithmetic on hand-built endings
+// ══════════════════════════════════════════════════════════════
+{
+  // The last trick of a hand: west leads, south (bidder) wins it with a trump.
+  // Everything before it is given, so every number below is known in advance.
+  const ending = (over = {}) => {
+    const s = newRound(null, over.rules || {});
+    s.phase = 'playing'; s.trump = 'H';
+    s.highBidder = 'south'; s.highBid = over.bid ?? 30;
+    s.scores = { ns: 40, ew: -10, ...(over.scores || {}) };
+    s.meld = { south: 10, north: 6, west: 4, east: 0, ...(over.meld || {}) };
+    s.trickPts  = { ns: 15, ew: 7, ...(over.trickPts || {}) };
+    s.tricksWon = { ns: 8, ew: 3, ...(over.tricksWon || {}) };
+    for (const p of POSITIONS) s.hands[p] = [];
+    s.hands.south = [over.last || C('9', 'H')];
+    s.trickLeader = 'west'; s.trickLedSuit = 'S';
+    s.currentTrick = [{ seat: 'west', card: C('A', 'S') }, { seat: 'north', card: C('10', 'S') }, { seat: 'east', card: C('K', 'S') }];
+    const r = processPlayCard(s, 'south', s.hands.south[0]);
+    assert(r.ok && r.roundOver, 'scoring: the last card ends the hand');
+    return s;
+  };
+
+  // made: 16 meld + 15 + 3 counters + 1 last trick = 35 against a bid of 30
+  let s = ending();
+  assertEq(s.trickPts.ns, 19, 'scoring: A+10+K and the last-trick point go to the trick winner');
+  assertEq(s.trickPts.ew, 7, 'scoring: the losers of the last trick gain nothing from it');
+  assertEq(s.tricksWon.ns, 9, 'scoring: trick count goes to the winner');
+  assertEq(s.scores.ns, 75, 'scoring: bid made adds meld + points (40 + 16 + 19)');
+  assertEq(s.scores.ew, 1, 'scoring: defenders add their meld + points (-10 + 4 + 7)');
+  assertEq(s.lastRoundResult.bidMet, true, 'scoring: 35 makes a bid of 30');
+  assertEq(JSON.stringify(s.history[0].delta), JSON.stringify({ ns: 35, ew: 11 }), 'scoring: score sheet records the deltas');
+  assertEq(JSON.stringify(s.history[0].total), JSON.stringify({ ns: 75, ew: 1 }), 'scoring: score sheet records the totals');
+  assertEq(checkWinner(s), null, 'scoring: nobody is out at 75');
+
+  // exactly the bid is enough; one more is a set, and a set costs the bid (meld and points are lost)
+  s = ending({ bid: 35 });
+  assertEq(s.lastRoundResult.bidMet, true, 'scoring: a total equal to the bid makes it');
+  assertEq(s.scores.ns, 75, 'scoring: exact bid scores the full total');
+  s = ending({ bid: 36 });
+  assertEq(s.lastRoundResult.bidMet, false, 'scoring: one short is a set');
+  assertEq(s.scores.ns, 4, 'scoring: a set subtracts the bid (40 - 36) and nothing is added');
+  assertEq(s.scores.ew, 1, 'scoring: defenders still score when the bidders are set');
+  assertEq(JSON.stringify(s.history[0].delta), JSON.stringify({ ns: -36, ew: 11 }), 'scoring: a set is recorded as minus the bid');
+
+  // the defenders can be the bidding side too (east bids, loses the last trick)
+  s = newRound(null, {});
+  s.phase = 'playing'; s.trump = 'H'; s.highBidder = 'east'; s.highBid = 25;
+  s.scores = { ns: 0, ew: 100 };
+  s.meld = { south: 2, north: 0, west: 9, east: 6 };
+  s.trickPts = { ns: 5, ew: 16 }; s.tricksWon = { ns: 3, ew: 8 };
+  for (const p of POSITIONS) s.hands[p] = [];
+  s.hands.south = [C('A', 'H')];
+  s.trickLeader = 'west'; s.trickLedSuit = 'S';
+  s.currentTrick = [{ seat: 'west', card: C('A', 'S') }, { seat: 'north', card: C('9', 'S') }, { seat: 'east', card: C('K', 'S') }];
+  processPlayCard(s, 'south', s.hands.south[0]);
+  assertEq(s.scores.ew, 131, 'scoring: east/west bidders add 15 meld + 16 points');
+  assertEq(s.scores.ns, 11, 'scoring: north/south defenders add 2 meld + 5 + 3 counters + last trick');
+
+  // last-trick bonus follows the house rule
+  for (const bonus of [1, 2]) {
+    s = ending({ rules: { lastTrickBonus: bonus } });
+    assertEq(s.trickPts.ns, 18 + bonus, `scoring: last trick is worth ${bonus} with that rule`);
+    assertEq(s.trickPts.ns + s.trickPts.ew, 25 + bonus, `scoring: ${25 + bonus} points taken in all`);
+  }
+
+  // a side that takes no tricks: its meld counts only when the rule says so
+  const blanked = rules => ending({ rules, trickPts: { ns: 21, ew: 0 }, tricksWon: { ns: 11, ew: 0 } });
+  s = blanked({ needTrickToScore: true });
+  assertEq(s.scores.ew, -10, 'scoring: no tricks, no score — meld is lost');
+  assertEq(s.lastRoundResult.enemTotal, 0, 'scoring: trickless defenders total 0');
+  s = blanked({ needTrickToScore: false });
+  assertEq(s.scores.ew, -6, 'scoring: with the rule off, trickless meld still counts');
+  // …and a bidding side with no tricks is set whatever its meld
+  s = newRound(null, { needTrickToScore: true });
+  s.phase = 'playing'; s.trump = 'H'; s.highBidder = 'north'; s.highBid = 25;
+  s.scores = { ns: 50, ew: 50 };
+  s.meld = { south: 20, north: 20, west: 0, east: 0 };
+  s.trickPts = { ns: 0, ew: 22 }; s.tricksWon = { ns: 0, ew: 11 };
+  for (const p of POSITIONS) s.hands[p] = [];
+  s.hands.south = [C('9', 'S')];
+  s.trickLeader = 'west'; s.trickLedSuit = 'S';
+  s.currentTrick = [{ seat: 'west', card: C('A', 'S') }, { seat: 'north', card: C('J', 'S') }, { seat: 'east', card: C('K', 'S') }];
+  processPlayCard(s, 'south', s.hands.south[0]);
+  assertEq(s.lastRoundResult.bidMet, false, 'scoring: 40 meld without a trick does not make 25');
+  assertEq(s.scores.ns, 25, 'scoring: the trickless bidders are set (50 - 25)');
+  assertEq(s.scores.ew, 75, 'scoring: defenders take all 25 points (22 + A + K + last trick)');
+
+  // going out: the bidding side wins a photo finish, even with the lower score
+  s = ending({ scores: { ns: 120, ew: 145 } });
+  assertEq(s.scores.ns, 155, 'scoring: bidders pass the goal'); assertEq(s.scores.ew, 156, 'scoring: defenders pass it by more');
+  assertEq(checkWinner(s), 'ns', 'scoring: the bidding side goes out first');
+  assertEq(s.lastRoundResult.bothOut, true, 'scoring: a double finish is flagged');
+  s = ending({ scores: { ns: 120, ew: 145 }, bid: 40 });
+  assertEq(checkWinner(s), 'ew', 'scoring: a set bidder cannot go out — the defenders win');
+  s = ending({ scores: { ns: 114, ew: 100 } });
+  assertEq(checkWinner(s), null, 'scoring: 149 is not out at 150');
+  s = ending({ scores: { ns: 115, ew: 100 } });
+  assertEq(checkWinner(s), 'ns', 'scoring: exactly the goal wins');
+  s = ending({ scores: { ns: 115, ew: 100 }, rules: { goal: 300 } });
+  assertEq(checkWinner(s), null, 'scoring: the goal is the house rule, not 150');
+
+  // trick winner: trump beats the led suit, a higher trump beats a lower, the first of twins wins
+  const win = (cards, trump) => {
+    const t = newRound(null, { playRules: 'follow_suit' });
+    t.phase = 'playing'; t.trump = trump; t.highBidder = 'south'; t.highBid = 25;
+    for (const p of POSITIONS) t.hands[p] = [C('9', 'D'), C('9', 'D', 1)];
+    const order = ['west', 'north', 'east', 'south'];
+    t.trickLeader = 'west';
+    order.forEach((p, i) => { t.hands[p][0] = cards[i]; });
+    let r;
+    order.forEach((p, i) => { r = processPlayCard(t, p, cards[i]); assert(r.ok, `trick winner: ${p} may play (${r.error})`); });
+    return t.trickLeader;
+  };
+  assertEq(win([C('A', 'S'), C('10', 'S'), C('K', 'S'), C('9', 'S')], 'H'), 'west', 'trick: highest of the led suit wins');
+  assertEq(win([C('K', 'S'), C('A', 'S'), C('10', 'S'), C('Q', 'S')], 'H'), 'north', 'trick: the ace beats the ten');
+  assertEq(win([C('Q', 'S'), C('K', 'S'), C('10', 'S'), C('J', 'S')], 'H'), 'east', 'trick: the ten beats the king');
+  assertEq(win([C('A', 'S'), C('9', 'H'), C('10', 'S'), C('K', 'S')], 'H'), 'north', 'trick: the lowest trump beats an ace');
+  assertEq(win([C('A', 'S'), C('9', 'H'), C('J', 'H'), C('K', 'S')], 'H'), 'east', 'trick: a higher trump over-trumps');
+  assertEq(win([C('A', 'S'), C('A', 'S', 1), C('10', 'S'), C('K', 'S')], 'H'), 'west', 'trick: of two identical cards the first played wins');
+  assertEq(win([C('9', 'S'), C('A', 'C'), C('A', 'D'), C('10', 'D')], 'H'), 'west', 'trick: off-suit cards never win');
+}
+
+// ══════════════════════════════════════════════════════════════
 // 6. FULL-GAME SIMULATIONS (bots at all four seats)
 // ══════════════════════════════════════════════════════════════
 
@@ -368,8 +523,43 @@ function currentActorSim(state) {
   }
 }
 
+// An independent scorekeeper: re-derives a hand's result from the tricks as
+// they were played, without calling any of the engine's scoring code.
+const REF_RANK = ['9', 'J', 'Q', 'K', '10', 'A'];
+const REF_TEAM = { south: 'ns', north: 'ns', west: 'ew', east: 'ew' };
+function referenceResult(state, scoresBefore) {
+  const rules = state.rules;
+  const pts = { ns: 0, ew: 0 }, tricks = { ns: 0, ew: 0 };
+  state.trickHistory.forEach((t, i) => {
+    const led = t.cards[0].card.s;
+    let best = t.cards[0];
+    for (const c of t.cards.slice(1)) {
+      const a = c.card, b = best.card;
+      const beatsIt = a.s === b.s ? REF_RANK.indexOf(a.r) > REF_RANK.indexOf(b.r)
+                                  : a.s === state.trump && b.s !== state.trump;
+      if (beatsIt && (a.s === led || a.s === state.trump)) best = c;
+    }
+    const team = REF_TEAM[best.seat];
+    tricks[team]++;
+    pts[team] += t.cards.filter(c => ['A', '10', 'K'].includes(c.card.r)).length;
+    if (i === state.trickHistory.length - 1) pts[team] += rules.lastTrickBonus;
+    assertEq(t.winner, best.seat, 'reference: trick winner');
+  });
+  const bidTeam = REF_TEAM[state.highBidder], other = bidTeam === 'ns' ? 'ew' : 'ns';
+  const meld = { ns: state.meld.south + state.meld.north, ew: state.meld.west + state.meld.east };
+  const total = t => (rules.needTrickToScore && tricks[t] === 0) ? 0 : meld[t] + pts[t];
+  const made = total(bidTeam) >= state.highBid;
+  const scores = { ...scoresBefore };
+  scores[bidTeam] += made ? total(bidTeam) : -state.highBid;
+  scores[other]   += total(other);
+  const goal = rules.goal;
+  const winner = scores[bidTeam] >= goal ? bidTeam : scores[other] >= goal ? other : null;
+  return { scores, made, winner, pts, tricks };
+}
+
 function playOneGame(gameIdx, ruleset, tag) {
   let state = newRound(null, ruleset);
+  let scoresBefore = { ...state.scores };
   const rules = state.rules;
   const pointsInPlay = 24 + rules.lastTrickBonus;
   dealCards(state);
@@ -411,6 +601,20 @@ function playOneGame(gameIdx, ruleset, tag) {
       } else {
         if (res.enemTricksWon === 0) assertEq(res.enemTotal, res.enemMeld, `${id}: trickless meld still scores`);
       }
+
+      // the whole result, re-derived independently from the cards played
+      assertEq(state.trickHistory.length, 12, `${id}: 12 tricks recorded`);
+      const ref = referenceResult(state, scoresBefore);
+      assertEq(JSON.stringify(state.scores), JSON.stringify(ref.scores), `${id} round ${rounds}: score matches the reference scorekeeper`);
+      assertEq(res.bidMet, ref.made, `${id} round ${rounds}: made/set matches the reference`);
+      assertEq(JSON.stringify(state.trickPts), JSON.stringify(ref.pts), `${id} round ${rounds}: points taken match the reference`);
+      assertEq(JSON.stringify(state.tricksWon), JSON.stringify(ref.tricks), `${id} round ${rounds}: tricks won match the reference`);
+      assertEq(checkWinner(state), ref.winner, `${id} round ${rounds}: winner matches the reference`);
+      const sheet = state.history[state.history.length - 1];
+      assertEq(state.history.length, rounds, `${id}: one score-sheet line per hand`);
+      assertEq(JSON.stringify(sheet.total), JSON.stringify(ref.scores), `${id}: score sheet total`);
+      assertEq(sheet.delta.ns, ref.scores.ns - scoresBefore.ns, `${id}: score sheet delta`);
+      scoresBefore = { ...state.scores };
 
       const winner = checkWinner(state);
       if (winner) {
@@ -460,8 +664,10 @@ function playOneGame(gameIdx, ruleset, tag) {
       redeals++;
       assert(!rules.stickDealer, `${id}: redeal only when stick-the-dealer is off`);
       assert(redeals < 500, `${id}: not stuck in redeals`);
-      state = newRound(state);
+      const roundBefore = state.roundNum;
+      state = newRound(state, undefined, { redeal: true });
       dealCards(state);
+      assertEq(state.roundNum, roundBefore, `${id}: a thrown-in hand does not advance the round`);
     }
   }
 }

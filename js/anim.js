@@ -1,721 +1,679 @@
 // ══════════════════════════════════════════════════════════════
-//  anim.js  —  Card Animation Engine
+//  anim.js  —  table layout + card rendering + animation
 //
-//  Architecture:
-//    • All card elements are positioned absolutely on #anim-layer
-//    • The "logical" hand / trick zones are invisible anchor divs
-//    • We FLIP-animate: capture start rect → move to end → animate delta
-//    • Cards have a 3-D flip (CSS transform rotateY) for face-up reveal
-//
-//  Public API (called by ui.js):
-//    animDeal(hands)              — deal 12 cards to each seat
-//    animPlayCard(card, fromPos)  — card flies from hand to trick slot
-//    animTrickSweep(winnerPos, trickCards) — collect trick to winner
-//    animPassCards(cards, fromPos, toPos)  — my 3 cards arc to a seat
-//    animFlyBacks(fromPos, toPos, n)       — n card backs fly between seats
-//    rebuildHandFan(pos, cards, opts)      — re-layout a hand fan
-//    rebuildOppStubs(pos, count)  — face-down fan for a hidden hand
-//    cleanupRegistry(validKeys)   — drop card elements no longer in play
+//  • Every position and size is derived from the viewport by
+//    computeLayout(): one card width (--cw) drives the hand fan, the
+//    opponents' fans, the trick slots, the seats and the panels, so
+//    the table works from a phone to a 4K monitor and re-flows on
+//    resize or rotation.
+//  • Cards are absolutely positioned elements on #anim-layer.
+//    The hover / focus / selection lift is applied to an INNER
+//    element, so a card's hit area never moves and never re-stacks
+//    over its neighbours — a click always lands on the card you see.
+//  • One delegated click + keyboard handler serves the whole hand:
+//    arrow keys move between cards, Enter/Space plays, and on touch
+//    screens the first tap raises a card and the second plays it.
+//  • All durations run through animScale(): 0 under
+//    prefers-reduced-motion (everything is placed instantly),
+//    shorter or longer with the table's pace setting.
 // ══════════════════════════════════════════════════════════════
 
 'use strict';
 
-// ── Constants ────────────────────────────────────────────────
-const CARD_W    = 80;   // px, matches CSS
-const CARD_H    = 120;
-const FAN_LIFT  = 22;   // px upward lift on hover in fan
-const FAN_SPREAD = 28;  // px overlap reduction vs full stack
-const MAX_FAN_ROT = 32; // degrees total arc for 12-card hand
+// ── Layout ───────────────────────────────────────────────────
 
-// Seat anchor positions (center of each seat area, relative to #table)
-// These are recomputed on resize via getSeatCenter()
-const SEAT_ORIGINS = { south: null, north: null, west: null, east: null };
+let CARD_W = 80;    // live card size in px (set by computeLayout)
+let CARD_H = 120;
 
-// Card registry: cardKey → { el, cardData, pos (absolute seat) }
+const LAYOUT = {
+  W: 1280, H: 720, topBar: 46,
+  cw: 80, ch: 120,          // my cards / trick cards
+  ocw: 48, och: 72,         // opponents' face-down cards
+  cx: 640, cy: 330,         // centre of the trick area
+  handY: 600,               // centre line of my hand
+  handTop: 520,             // top edge of my (lifted) hand
+  portrait: false,
+  version: 0,               // bumped whenever the geometry changes
+};
+
+function clampNum(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function computeLayout() {
+  const table = document.getElementById('table');
+  if (!table) return;
+  const W = table.clientWidth  || window.innerWidth;
+  const H = table.clientHeight || window.innerHeight;
+  if (!W || !H) return;
+  const topBar = document.getElementById('top-bar')?.offsetHeight || 46;
+  const portrait = W < H * 1.05;
+
+  // one card width drives everything
+  let cw = portrait ? Math.min(W / 6.6, (H - topBar) / 11.5)
+                    : Math.min(W / 13.5, (H - topBar) / 8.5);
+  cw = Math.round(clampNum(cw, 36, 112));
+  const ch = Math.round(cw * 1.5);
+  const oppScale = 0.6;
+  const ocw = Math.round(cw * oppScale), och = Math.round(ch * oppScale);
+
+  const pad = Math.round(clampNum(cw * 0.12, 6, 14));
+  // the outer cards of the fan are tilted, so their corners hang a little lower
+  const handY   = H - pad - ch / 2 - Math.round(cw * 0.2);
+  const handTop = handY - ch / 2 - ch * 0.26;            // room for the arc and the lift
+  const northBottom = topBar + pad + och + Math.round(cw * 0.5);
+  const hintH = Math.round(clampNum(cw * 0.5, 26, 40));
+  // above the hand: the turn hint — and on a tall, narrow screen your own
+  // name plate sits there too, under the hint
+  const band = portrait ? hintH + 40 : hintH;
+  const cy = Math.round((northBottom + (handTop - band)) / 2);
+  const cx = Math.round(W / 2);
+
+  const changed = LAYOUT.W !== W || LAYOUT.H !== H || LAYOUT.cw !== cw || LAYOUT.topBar !== topBar;
+  Object.assign(LAYOUT, { W, H, topBar, cw, ch, ocw, och, cx, cy, handY, handTop, portrait, pad, hintH });
+  if (changed) LAYOUT.version++;
+  CARD_W = cw; CARD_H = ch;
+
+  const st = table.style;
+  st.setProperty('--cw', cw + 'px');
+  st.setProperty('--ch', ch + 'px');
+  st.setProperty('--ocw', ocw + 'px');
+  st.setProperty('--och', och + 'px');
+  st.setProperty('--mid-x', cx + 'px');
+  st.setProperty('--mid-y', cy + 'px');
+  st.setProperty('--hand-top', Math.round(handTop) + 'px');
+  st.setProperty('--hint-y', Math.round(handTop - band + hintH / 2 - 2) + 'px');
+  st.setProperty('--north-y', (topBar + pad) + 'px');
+  st.setProperty('--side-x', (pad + och + 6) + 'px');
+  table.classList.toggle('portrait', portrait);
+  table.classList.toggle('compact', cw < 56);
+}
+
+/** Centre of a seat's hand fan */
+function getHandBaseline(dispPos) {
+  const L = LAYOUT;
+  switch (dispPos) {
+    case 'north': return { cx: L.cx, baseY: L.topBar + L.pad + L.och / 2 };
+    case 'west':  return { cx: L.pad + L.och / 2, baseY: L.cy };
+    case 'east':  return { cx: L.W - L.pad - L.och / 2, baseY: L.cy };
+    default:      return { cx: L.cx, baseY: L.handY };
+  }
+}
+
+/** Centre of a seat's slot in the trick area */
+function trickSlot(dispPos) {
+  const L = LAYOUT;
+  switch (dispPos) {
+    case 'north': return { x: L.cx, y: L.cy - L.ch * 0.56 };
+    case 'south': return { x: L.cx, y: L.cy + L.ch * 0.56 };
+    case 'west':  return { x: L.cx - L.cw * 1.04, y: L.cy };
+    default:      return { x: L.cx + L.cw * 1.04, y: L.cy };
+  }
+}
+
+function tableCenter() { return { x: LAYOUT.cx, y: LAYOUT.cy }; }
+
+/** Fan positions for `count` cards at a seat: [{x, y, rot}] */
+function fanPositions(count, dispPos) {
+  if (count <= 0) return [];
+  const L = LAYOUT;
+  const mine = dispPos === 'south';
+  const w = mine ? L.cw : L.ocw;
+  const h = mine ? L.ch : L.och;
+  const base = getHandBaseline(dispPos);
+  const vertical = dispPos === 'west' || dispPos === 'east';
+
+  // overlap as real hands do, but never wider than the space available
+  const room = vertical ? (L.handTop - L.hintH - (L.topBar + L.pad + L.och) - h) * 0.9
+                        // (the end cards of a full fan lean outward: leave room for their corners)
+                        : (mine ? L.W - 2 * L.pad - w - h * 0.03 * Math.min(12, count)
+                                : Math.min(L.W * 0.5, L.W - 2 * (L.pad + L.och + 12)) - w);
+  const want = w * (mine ? 0.44 : 0.34);
+  const spread = count > 1 ? Math.max(4, Math.min(want, room / (count - 1))) : 0;
+  const total  = spread * (count - 1);
+  const arc    = Math.min(h * (mine ? 0.16 : 0.12), total * 0.07);
+  const maxRot = Math.min(mine ? 30 : 34, count * 2.5) * (total > 0 ? Math.min(1, total / (w * 3)) : 0);
+
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const t = count === 1 ? 0 : i / (count - 1) - 0.5;      // -0.5 … 0.5
+    const off  = t * total;
+    const lift = (0.25 - t * t) * 4 * arc;                  // centre rises toward the table
+    const rot  = t * maxRot;
+    if (dispPos === 'south')      out.push({ x: base.cx + off, y: base.baseY - lift, rot });
+    else if (dispPos === 'north') out.push({ x: base.cx + off, y: base.baseY + lift, rot: 180 - rot });
+    else if (dispPos === 'west')  out.push({ x: base.cx + lift, y: base.baseY + off, rot: 90 - rot });
+    else                          out.push({ x: base.cx - lift, y: base.baseY + off, rot: -90 - rot });
+  }
+  return out;
+}
+
+// ── Animation clock ──────────────────────────────────────────
+
+const reducedMotionQuery = typeof matchMedia === 'function'
+  ? matchMedia('(prefers-reduced-motion: reduce)') : null;
+
+/** Multiplier for every duration: 0 = place things instantly */
+function animScale() {
+  if (reducedMotionQuery && reducedMotionQuery.matches) return 0;
+  const p = (typeof V !== 'undefined' && V && V.rules && V.rules.pace) || 'normal';
+  return p === 'fast' ? 0.55 : p === 'relaxed' ? 1.15 : 1;
+}
+
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+/** A pause that shrinks with the pace and vanishes under reduced motion */
+function animWait(ms) { const s = animScale(); return s ? wait(ms * s) : Promise.resolve(); }
+
+// ── Layer + card registry ────────────────────────────────────
+
+let animLayer = null;
+let _resizeTimer = null;
+
+// cardKey → { el, cardData }
 const CARD_REGISTRY = {};
 
-// Trick slot positions cache
-const TRICK_RECTS = {};
-
-// ── Layer setup ──────────────────────────────────────────────
-let animLayer = null;
-let _resizeWired = false;
+// How the cards in my hand currently respond to input
+const HAND = {
+  order: [],            // keys left → right
+  legal: new Set(),     // keys that may be activated
+  clickable: false,
+  mode: 'idle',         // 'play' | 'select' | 'idle'
+  onActivate: null,     // (cardData) => void
+  armed: null,          // touch: key raised by the first tap
+};
+let lastPointerType = 'mouse';
 
 function initAnimLayer() {
   animLayer = document.getElementById('anim-layer');
   if (!animLayer) {
     animLayer = document.createElement('div');
     animLayer.id = 'anim-layer';
-    animLayer.style.cssText = `
-      position:absolute; inset:0; pointer-events:none; overflow:visible; z-index:20;
-    `;
     document.getElementById('table').appendChild(animLayer);
   }
-  if (!_resizeWired) {
-    _resizeWired = true;
+  if (!animLayer._wired) {
+    animLayer._wired = true;
+    animLayer.addEventListener('pointerdown', e => { lastPointerType = e.pointerType || 'mouse'; }, true);
+    animLayer.addEventListener('click', onHandClick);
+    animLayer.addEventListener('keydown', onHandKey);
+    document.addEventListener('pointerdown', e => {
+      // tapping away from the hand lowers a raised card
+      if (HAND.armed && !e.target.closest?.('.anim-card.my-card')) setArmed(null);
+    });
     window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    reducedMotionQuery?.addEventListener?.('change', () => {});
   }
-  onResize();
+  computeLayout();
 }
 
-let _resizeTimer = null;
 function onResize() {
-  for (const pos of ['south','north','west','east']) {
-    SEAT_ORIGINS[pos] = getSeatCenter(pos);
-    TRICK_RECTS[pos]  = getTrickSlotRect(pos);
-  }
-  // Re-fan hands against the new table size (debounced)
   clearTimeout(_resizeTimer);
   _resizeTimer = setTimeout(() => {
-    if (typeof V !== 'undefined' && V && typeof refreshAllHands === 'function') refreshAllHands();
-  }, 150);
+    const before = LAYOUT.version;
+    computeLayout();
+    if (LAYOUT.version === before) return;
+    if (typeof V !== 'undefined' && V && typeof relayoutTable === 'function') relayoutTable();
+  }, 120);
 }
 
-// ── Geometry helpers ─────────────────────────────────────────
+// ── Card elements ────────────────────────────────────────────
 
-function tableRect() {
-  const el = document.getElementById('table');
-  if (!el) return { width: window.innerWidth, height: window.innerHeight, left: 0, top: 0 };
-  const r = el.getBoundingClientRect();
-  // If table has no size yet (layout not settled), fall back to window
-  if (r.width === 0 || r.height === 0) {
-    return { width: window.innerWidth, height: window.innerHeight, left: 0, top: 0 };
-  }
-  return r;
-}
+const RANK_NAME = { A: 'Ace', '10': 'Ten', K: 'King', Q: 'Queen', J: 'Jack', '9': 'Nine' };
+const FACE_DECOR = { J: '\u2694', Q: '\u2655', K: '\u2654' }; // swords, queen, king
 
-function tableCenter() {
-  const t = tableRect();
-  return { x: t.width / 2, y: t.height / 2 };
-}
-
-function elCenter(el) {
-  const r = el.getBoundingClientRect();
-  const t = tableRect();
-  return { x: r.left - t.left + r.width/2, y: r.top - t.top + r.height/2 };
-}
-
-function getSeatCenter(dispPos) {
-  const seat = document.getElementById('seat-' + dispPos);
-  if (!seat) return { x: 0, y: 0 };
-  return elCenter(seat);
-}
-
-function getTrickSlotRect(dispPos) {
-  const slot = document.getElementById('trick-' + dispPos);
-  if (!slot) return { x: 0, y: 0, w: CARD_W, h: CARD_H };
-  const r = slot.getBoundingClientRect();
-  const t = tableRect();
-  return { x: r.left - t.left, y: r.top - t.top, w: r.width, h: r.height };
-}
-
-// Face card decorative letters
-const FACE_LETTERS = { J: 'J', Q: 'Q', K: 'K' };
-const FACE_DECOR   = { J: '\u2694', Q: '\u2655', K: '\u2654' }; // swords, queen, king
+function cardLabel(card) { return `${RANK_NAME[card.r]} of ${SUIT_NAME[card.s]}`; }
 
 function createCardEl(card, faceDown = false) {
-  const key = cardKey(card);
-  const isRed = RED_SUITS.has(card.s);
   const sym = SUIT_SYM[card.s];
   const isFace = card.r === 'J' || card.r === 'Q' || card.r === 'K';
 
   const wrapper = document.createElement('div');
-  wrapper.className = 'anim-card' + (isRed ? ' red' : '');
-  wrapper.dataset.key = key;
-  wrapper.style.cssText = `
-    position: absolute; width: ${CARD_W}px; height: ${CARD_H}px;
-    pointer-events: none;
-    transform-style: preserve-3d;
-    transition: none;
-    will-change: transform;
-    cursor: pointer;
-  `;
+  wrapper.className = 'anim-card suit-' + card.s + (faceDown ? ' flipped' : '');
+  wrapper.dataset.key = cardKey(card);
+  wrapper.setAttribute('role', 'button');
+  wrapper.setAttribute('aria-label', cardLabel(card));
+  wrapper.tabIndex = -1;
 
-  // Front face
-  const front = document.createElement('div');
-  front.className = 'anim-card-face anim-card-front' + (isRed ? ' red' : '') + (isFace ? ' face-card' : '');
+  let center;
+  if (isFace)            center = `<div class="ac-face-body"><div class="ac-face-letter">${card.r}</div><div class="ac-face-decor">${FACE_DECOR[card.r]}</div></div>`;
+  else if (card.r === 'A') center = `<div class="ac-ace-pip">${sym}</div>`;
+  else                   center = `<div class="ac-pips">${(sym + ' ').repeat(card.r === '10' ? 10 : 9).trim()}</div>`;
 
-  // Center content: pips for number cards, decorative for face cards
-  let centerHTML = '';
-  if (isFace) {
-    centerHTML = `<div class="ac-face-body">
-      <div class="ac-face-letter">${card.r}</div>
-      <div class="ac-face-decor">${FACE_DECOR[card.r]}</div>
-    </div>`;
-  } else if (card.r === 'A') {
-    centerHTML = `<div class="ac-ace-pip">${sym}</div>`;
-  } else {
-    // Number cards: show pip count in center
-    const count = card.r === '10' ? 10 : parseInt(card.r) || 0;
-    if (count === 9) {
-      centerHTML = `<div class="ac-pips">${(sym + ' ').repeat(9).trim()}</div>`;
-    } else if (count === 10) {
-      centerHTML = `<div class="ac-pips">${(sym + ' ').repeat(10).trim()}</div>`;
-    }
-  }
-
-  front.innerHTML = `
-    <div class="ac-corner"><span class="ac-rank">${card.r}</span><span class="ac-suit">${sym}</span></div>
-    ${centerHTML}
-    <div class="ac-corner ac-corner-bot"><span class="ac-rank">${card.r}</span><span class="ac-suit">${sym}</span></div>`;
-
-  // Back face
-  const back = document.createElement('div');
-  back.className = 'anim-card-face anim-card-back';
-  back.innerHTML = `<div class="ac-back-pattern"></div>`;
-
-  wrapper.appendChild(front);
-  wrapper.appendChild(back);
-
-  if (faceDown) wrapper.classList.add('flipped');
-
+  wrapper.innerHTML =
+    `<div class="anim-card-inner">` +
+      `<div class="anim-card-face anim-card-front${isFace ? ' face-card' : ''}">` +
+        `<div class="ac-corner"><span class="ac-rank">${card.r}</span><span class="ac-suit">${sym}</span></div>` +
+        center +
+        `<div class="ac-corner ac-corner-bot"><span class="ac-rank">${card.r}</span><span class="ac-suit">${sym}</span></div>` +
+      `</div>` +
+      `<div class="anim-card-face anim-card-back"><div class="ac-back-pattern"></div></div>` +
+    `</div>`;
   return wrapper;
 }
 
-// Register and position a card at absolute table coordinates
-function placeCard(el, x, y, rotation = 0, scaleX = 1, scaleY = 1) {
-  el.style.left   = (x - CARD_W / 2) + 'px';
-  el.style.top    = (y - CARD_H / 2) + 'px';
-  el.style.transform = `rotate(${rotation}deg) scale(${scaleX},${scaleY})`;
-}
-
-// ── FLIP animation utility ────────────────────────────────────
-// Move element from current position to target (x,y,rot) with animation
-
-function animMoveTo(el, toX, toY, toRot, opts = {}) {
-  const {
-    duration    = 380,
-    easing      = 'cubic-bezier(0.22,1,0.36,1)',
-    delay       = 0,
-    scaleStart  = 1,
-    scaleEnd    = 1,
-    onComplete  = null,
-    zIndex      = null,
-  } = opts;
-
-  if (zIndex !== null) el.style.zIndex = zIndex;
-
-  const fromLeft = parseFloat(el.style.left) || 0;
-  const fromTop  = parseFloat(el.style.top)  || 0;
-  const fromMat  = new DOMMatrix(el.style.transform || '');
-  const fromRot  = Math.atan2(fromMat.m21, fromMat.m11) * (180/Math.PI);
-
-  const toLeft = toX - CARD_W / 2;
-  const toTop  = toY - CARD_H / 2;
-
-  const anim = el.animate([
-    { left: fromLeft+'px', top: fromTop+'px', transform: `rotate(${fromRot}deg) scale(${scaleStart})` },
-    { left: toLeft+'px',   top: toTop+'px',   transform: `rotate(${toRot}deg) scale(${scaleEnd})` },
-  ], {
-    duration, easing, delay, fill: 'forwards'
-  });
-
-  anim.onfinish = () => {
-    el.style.left      = toLeft + 'px';
-    el.style.top       = toTop  + 'px';
-    el.style.transform = `rotate(${toRot}deg) scale(${scaleEnd})`;
-    anim.cancel();
-    if (onComplete) onComplete();
-  };
-  return anim;
-}
-
-// Flip a card face-up (or face-down).
-// Face state is a visibility swap on the two faces (see .flipped CSS),
-// so it can't be clobbered by the inline position/rotation transforms;
-// the flip look is a scaleX pinch with the face swap at the midpoint.
-function flipCard(el, faceUp = true, duration = 280, delay = 0) {
-  return new Promise(resolve => {
-    if (el.classList.contains('flipped') === !faceUp) { resolve(); return; }
-    const base = el.style.transform || '';
-    const mid = duration / 2;
-    const a1 = el.animate([
-      { transform: base + ' scaleX(1)' },
-      { transform: base + ' scaleX(0.02)' },
-    ], { duration: mid, delay, fill: 'forwards', easing: 'ease-in' });
-
-    a1.onfinish = () => {
-      el.classList.toggle('flipped', !faceUp);
-      const a2 = el.animate([
-        { transform: base + ' scaleX(0.02)' },
-        { transform: base + ' scaleX(1)' },
-      ], { duration: mid, fill: 'forwards', easing: 'ease-out' });
-      a2.onfinish = () => { a1.cancel(); a2.cancel(); el.style.transform = base; resolve(); };
-    };
-  });
-}
-
-// ── Fan layout math ───────────────────────────────────────────
-
-function fanPositions(count, containerCenterX, baseY, dispPos) {
-  if (count === 0) return [];
-  const isVertical = dispPos === 'west' || dispPos === 'east';
-
-  // Arc parameters — tight overlap like holding real cards
-  const spreadPx  = Math.min(32, 380 / count);  // px between card centers (~60% overlap)
-  const totalW    = spreadPx * (count - 1);
-  const arcRadius = Math.max(280, count * 26);   // controls arc depth
-  const maxRot    = Math.min(MAX_FAN_ROT, count * 2.5);
-
-  const positions = [];
-  for (let i = 0; i < count; i++) {
-    const t    = count === 1 ? 0 : (i / (count - 1)) - 0.5; // -0.5 to 0.5
-    const xOff = t * totalW;
-    // Held-in-hand arc: center rises toward table, edges droop at baseline
-    const yOff = (0.25 - t * t) * (totalW * totalW) / (2 * arcRadius);
-    const rot  = t * maxRot;
-
-    if (isVertical) {
-      const yPos = baseY + xOff;
-      const xPos = dispPos === 'west'
-        ? containerCenterX + yOff   // center curves rightward (toward table)
-        : containerCenterX - yOff;  // center curves leftward (toward table)
-      // Negate rot so fan opens outward (card tops point away from table center)
-      positions.push({ x: xPos, y: yPos, rot: -rot + (dispPos === 'west' ? 90 : -90) });
-    } else if (dispPos === 'north') {
-      positions.push({ x: containerCenterX + xOff, y: baseY + yOff, rot: -rot + 180 });
-    } else {
-      positions.push({ x: containerCenterX + xOff, y: baseY - yOff, rot });
-    }
-  }
-  return positions;
-}
-
-function getHandBaseline(dispPos) {
-  const t = tableRect();
-  switch (dispPos) {
-    case 'south': return { cx: t.width / 2,      baseY: t.height - 110 };
-    case 'north': return { cx: t.width / 2,      baseY: 110 };
-    case 'west':  return { cx: 80,                baseY: t.height / 2 };
-    case 'east':  return { cx: t.width - 80,      baseY: t.height / 2 };
-  }
-}
-
-// ── DEAL ANIMATION ────────────────────────────────────────────
-
-let _dealResolve = null;
-
-async function animDeal(handsData) {
-  // Wait for layout to fully settle before measuring positions
-  await wait(120);
-
-  const tr = tableRect();
-
-  // Clear any existing cards
-  clearAllCards();
-
-  // Create a deck pile in center
-  const tc = tableCenter();
-  const deckEl = document.createElement('div');
-  deckEl.className = 'deck-pile';
-  deckEl.style.cssText = `
-    position:absolute; width:${CARD_W}px; height:${CARD_H}px;
-    left:${tc.x - CARD_W/2}px; top:${tc.y - CARD_H/2}px;
-    pointer-events:none; z-index:25;
-  `;
-  for (let i = 0; i < 5; i++) {
-    const stub = document.createElement('div');
-    stub.className = 'anim-card-back-flat';
-    stub.style.cssText = `position:absolute; inset:${-i/2}px; border-radius:5px;`;
-    stub.innerHTML = `<div class="ac-back-pattern"></div>`;
-    deckEl.appendChild(stub);
-  }
-  animLayer.appendChild(deckEl);
-
-  // Deal order: 1 card at a time to each seat, 12 rounds
-  const dispPositions = ['south','west','north','east'];
-  const totalCards    = 48;
-  const dealInterval  = 55; // ms between cards
-
-  // Pre-sort all hands
-  const sortedHands = {};
-  for (const dp of dispPositions) {
-    const absP = displayToAbs(dp);
-    const raw  = handsData[absP];
-    if (raw && Array.isArray(raw)) {
-      const h = [...raw];
-      sortHand(h, typeof V !== 'undefined' && V ? V.trump : null);
-      sortedHands[dp] = h;
-    } else {
-      sortedHands[dp] = null; // card backs
-    }
-  }
-
-  // Build per-seat card lists
-  const seatCards = {};
-  for (const dp of dispPositions) {
-    seatCards[dp] = sortedHands[dp]; // null = backs, array = face-up
-  }
-  const seatCounts = { south: 0, west: 0, north: 0, east: 0 };
-  const seatHandEls = { south: [], west: [], north: [], east: [] };
-
-  await new Promise(resolve => {
-    let cardIdx = 0;
-    const interval = setInterval(() => {
-      if (cardIdx >= totalCards) {
-        clearInterval(interval);
-        setTimeout(() => {
-          deckEl.remove();
-          // Now fan out all hands
-          for (const dp of dispPositions) {
-            fanAnimateHand(dp, seatHandEls[dp], seatCards[dp]);
-          }
-          resolve();
-        }, 200);
-        return;
-      }
-
-      const dp    = dispPositions[cardIdx % 4];
-      const count = seatCounts[dp];
-      seatCounts[dp]++;
-
-      const cardData = seatCards[dp] ? seatCards[dp][count] : null;
-      const faceDown = !cardData;
-      const el       = faceDown
-        ? createCardBack()
-        : createCardEl(cardData, false);
-
-      if (cardData) {
-        const key = cardKey(cardData);
-        CARD_REGISTRY[key] = { el, cardData, dispPos: dp };
-      } else {
-        // give back a synthetic key
-        el.dataset.stub = dp + '-' + count;
-      }
-
-      // Start at deck center
-      el.style.left    = (tc.x - CARD_W / 2) + 'px';
-      el.style.top     = (tc.y - CARD_H / 2) + 'px';
-      el.style.zIndex  = 25 + cardIdx;
-      el.style.transform = 'rotate(0deg)';
-      animLayer.appendChild(el);
-      seatHandEls[dp].push(el);
-
-      // Animate to a stacked position near the seat
-      const baseline = getHandBaseline(dp);
-      const stackJitter = { x: (Math.random()-0.5)*4, y: (Math.random()-0.5)*4 };
-
-      animMoveTo(el, baseline.cx + stackJitter.x, baseline.baseY + stackJitter.y, 0, {
-        duration: 260,
-        easing: 'cubic-bezier(0.25,0.46,0.45,0.94)',
-        delay: 0,
-        zIndex: 25 + cardIdx,
-      });
-
-      cardIdx++;
-    }, dealInterval);
-  });
-
-  // Give it a moment for fan animation to settle
-  await wait(700);
-}
-
-function createCardBack() {
-  // Stub card back — no 3D flip needed since these never flip face-up.
-  // Uses a flat back face so inline transform (rotate) won't break visibility.
+/** A small face-down card (opponents' hands, cards in flight between seats) */
+function createCardBack(small = true) {
   const el = document.createElement('div');
-  el.className = 'anim-card';
-  el.style.cssText = `
-    position:absolute; width:${CARD_W}px; height:${CARD_H}px;
-    pointer-events:none; will-change:transform;
-  `;
-  const back = document.createElement('div');
-  back.className = 'anim-card-face anim-card-back-flat';
-  back.innerHTML = `<div class="ac-back-pattern"></div>`;
-  el.appendChild(back);
+  el.className = 'anim-card back-only' + (small ? ' small' : '');
+  el.setAttribute('aria-hidden', 'true');
+  el.innerHTML = `<div class="anim-card-inner"><div class="anim-card-back-flat"><div class="ac-back-pattern"></div></div></div>`;
   return el;
 }
 
-function fanAnimateHand(dispPos, els, cardDatas) {
-  const baseline = getHandBaseline(dispPos);
-  const positions = fanPositions(els.length, baseline.cx, baseline.baseY, dispPos);
+function sizeOf(el) {
+  return el.classList.contains('small') ? [LAYOUT.ocw, LAYOUT.och] : [LAYOUT.cw, LAYOUT.ch];
+}
 
-  els.forEach((el, i) => {
-    const p = positions[i];
-    const delay = i * 22;
-    animMoveTo(el, p.x, p.y, p.rot, {
-      duration: 320,
-      easing: 'cubic-bezier(0.34,1.56,0.64,1)',
-      delay,
-      zIndex: 30 + i,
-    });
+/** Put an element at table coordinates (its centre), no animation */
+function placeAt(el, x, y, rot = 0, scale = 1) {
+  const [w, h] = sizeOf(el);
+  el._pos = { x, y, rot, scale };
+  el.style.left = (x - w / 2) + 'px';
+  el.style.top  = (y - h / 2) + 'px';
+  el.style.transform = `rotate(${rot}deg) scale(${scale})`;
+}
 
-    // Make my cards interactive after fan settles
-    if (dispPos === 'south' && cardDatas && cardDatas[i]) {
-      setTimeout(() => {
-        el.style.pointerEvents = 'auto';
-        attachHoverEffect(el, p, i, els.length);
-      }, delay + 400);
-    }
+/** Animate an element to table coordinates; resolves when it has arrived */
+function animMoveTo(el, x, y, rot, opts = {}) {
+  const { duration = 380, easing = 'cubic-bezier(0.22,1,0.36,1)', delay = 0,
+          scaleEnd = 1, zIndex = null } = opts;
+  if (zIndex !== null) el.style.zIndex = zIndex;
+  const from = el._pos || { x, y, rot, scale: 1 };
+  const s = animScale();
+  el._anim?.cancel();
+  if (!s || !el.isConnected || typeof el.animate !== 'function') {
+    placeAt(el, x, y, rot, scaleEnd);
+    return Promise.resolve();
+  }
+  const [w, h] = sizeOf(el);
+  // take the shortest way round for the rotation
+  let dr = (rot - from.rot) % 360;
+  if (dr > 180) dr -= 360; else if (dr < -180) dr += 360;
+  const endRot = from.rot + dr;
+  const anim = el.animate([
+    { left: (from.x - w / 2) + 'px', top: (from.y - h / 2) + 'px', transform: `rotate(${from.rot}deg) scale(${from.scale})` },
+    { left: (x - w / 2) + 'px',      top: (y - h / 2) + 'px',      transform: `rotate(${endRot}deg) scale(${scaleEnd})` },
+  ], { duration: duration * s, easing, delay: delay * s, fill: 'both' });
+  el._anim = anim;
+  placeAt(el, x, y, rot, scaleEnd);          // the resting state, under the animation
+  return new Promise(resolve => {
+    const done = () => { if (el._anim === anim) { el._anim = null; } try { anim.cancel(); } catch {} resolve(); };
+    anim.onfinish = done;
+    anim.oncancel = () => resolve();
   });
 }
 
-// ── Hover effect for my cards ─────────────────────────────────
-
-function attachHoverEffect(el, basePos, idx, total) {
-  el.addEventListener('mouseenter', () => {
-    if (el.classList.contains('disabled-anim')) return;
-    el.style.transition = 'transform 0.15s cubic-bezier(0.34,1.56,0.64,1)';
-    el.style.zIndex     = 100;
-
-    const liftDir = basePos.rot > 0 ? 1 : basePos.rot < 0 ? -1 : 0;
-    const liftX   = liftDir * -FAN_LIFT * 0.3;
-    const liftY   = -FAN_LIFT;
-    el.style.transform = `translate(${liftX}px, ${liftY}px) rotate(${basePos.rot}deg) scale(1.06)`;
-  });
-  el.addEventListener('mouseleave', () => {
-    el.style.transition = 'transform 0.2s ease-out';
-    el.style.zIndex     = 30 + idx;
-    el.style.transform  = `rotate(${basePos.rot}deg)`;
+/** Flip a card face-up or face-down with a pinch (the face swap is a class) */
+function flipCard(el, faceUp = true, duration = 260) {
+  if (el.classList.contains('flipped') === !faceUp) return Promise.resolve();
+  const s = animScale();
+  const inner = el.querySelector('.anim-card-inner');
+  if (!s || !inner || typeof inner.animate !== 'function') {
+    el.classList.toggle('flipped', !faceUp);
+    return Promise.resolve();
+  }
+  return new Promise(resolve => {
+    const a1 = inner.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0.02)' }],
+      { duration: duration * s / 2, easing: 'ease-in', fill: 'forwards' });
+    a1.onfinish = () => {
+      el.classList.toggle('flipped', !faceUp);
+      const a2 = inner.animate([{ transform: 'scaleX(0.02)' }, { transform: 'scaleX(1)' }],
+        { duration: duration * s / 2, easing: 'ease-out' });
+      a1.cancel();
+      a2.onfinish = a2.oncancel = () => resolve();
+    };
+    a1.oncancel = () => resolve();
   });
 }
 
-// ── REBUILD HAND FAN ──────────────────────────────────────────
-// Called after a card is played / received — re-layouts the fan
+// ── My hand: input ───────────────────────────────────────────
 
+function myCardFromEvent(e) {
+  const el = e.target.closest?.('.anim-card.my-card');
+  return el && animLayer.contains(el) ? el : null;
+}
+
+function setArmed(key) {
+  if (HAND.armed === key) return;
+  if (HAND.armed) CARD_REGISTRY[HAND.armed]?.el.classList.remove('armed-anim');
+  HAND.armed = key;
+  if (key) CARD_REGISTRY[key]?.el.classList.add('armed-anim');
+}
+
+function activateCard(key, viaTouch) {
+  const entry = CARD_REGISTRY[key];
+  if (!entry) return;
+  if (!HAND.clickable || !HAND.legal.has(key) || !HAND.onActivate) {
+    if (HAND.clickable) nudgeCard(entry.el);      // "not that one"
+    return;
+  }
+  // On touch a single tap on a thin sliver of card should not be final:
+  // the first tap raises the card, the second plays it.
+  if (viaTouch && HAND.mode === 'play' && uiPrefs().confirmTap) {
+    if (HAND.armed !== key) { setArmed(key); return; }
+  }
+  setArmed(null);
+  HAND.onActivate(entry.cardData);
+}
+
+function onHandClick(e) {
+  const el = myCardFromEvent(e);
+  if (!el) return;
+  activateCard(el.dataset.key, (e.pointerType || lastPointerType) === 'touch');
+}
+
+function onHandKey(e) {
+  const el = myCardFromEvent(e);
+  if (!el) return;
+  const i = HAND.order.indexOf(el.dataset.key);
+  let j = -1;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') j = Math.min(HAND.order.length - 1, i + 1);
+  else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') j = Math.max(0, i - 1);
+  else if (e.key === 'Home') j = 0;
+  else if (e.key === 'End') j = HAND.order.length - 1;
+  else if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    activateCard(el.dataset.key, false);
+    return;
+  } else return;
+  e.preventDefault();
+  CARD_REGISTRY[HAND.order[j]]?.el.focus();
+}
+
+function nudgeCard(el) {
+  const inner = el.querySelector('.anim-card-inner');
+  if (!inner || !animScale() || typeof inner.animate !== 'function') return;
+  inner.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-4%)' },
+                 { transform: 'translateX(4%)' }, { transform: 'translateX(0)' }], { duration: 220 });
+}
+
+/** Move keyboard focus into the hand (first playable card) */
+function focusHand() {
+  const key = HAND.order.find(k => HAND.legal.has(k)) || HAND.order[0];
+  CARD_REGISTRY[key]?.el.focus();
+}
+
+// ── My hand: layout ──────────────────────────────────────────
+
+/**
+ * Lay out my hand. opts:
+ *   selKeys, legalKeys, receivedKeys — arrays of card keys
+ *   clickable — cards respond to input;  mode — 'play' | 'select'
+ *   onCardClick(card);  instant — place without animating
+ */
 function rebuildHandFan(dispPos, cardDataList, opts = {}) {
-  const { selKeys = [], legalKeys = [], receivedKeys = [], clickable = false, onCardClick = null } = opts;
+  const { selKeys = [], legalKeys = [], receivedKeys = [], clickable = false,
+          mode = 'idle', onCardClick = null, instant = false } = opts;
+  const positions = fanPositions(cardDataList.length, dispPos);
+  const base = getHandBaseline(dispPos);
+  const hadFocus = document.activeElement?.classList?.contains('my-card')
+    ? document.activeElement.dataset.key : null;
+  const trump = typeof V !== 'undefined' && V ? V.trump : null;
 
-  // Collect existing els for these cards and any stubs
-  const baseline  = getHandBaseline(dispPos);
-  const positions = fanPositions(cardDataList.length, baseline.cx, baseline.baseY, dispPos);
-
-  // Remove old stubs for this seat (non-keyed back cards)
-  animLayer.querySelectorAll(`[data-stub^="${dispPos}-"]`).forEach(e => e.remove());
+  HAND.order = cardDataList.map(cardKey);
+  HAND.legal = new Set(clickable ? legalKeys : []);
+  HAND.clickable = clickable;
+  HAND.mode = mode;
+  HAND.onActivate = onCardClick;
+  if (HAND.armed && (!clickable || !HAND.legal.has(HAND.armed))) setArmed(null);
 
   cardDataList.forEach((card, i) => {
     const key = cardKey(card);
     let entry = CARD_REGISTRY[key];
     if (!entry) {
       const el = createCardEl(card);
-      el.style.left  = (baseline.cx - CARD_W/2) + 'px';
-      el.style.top   = (baseline.baseY - CARD_H/2) + 'px';
       animLayer.appendChild(el);
-      entry = { el, cardData: card, dispPos };
-      CARD_REGISTRY[key] = entry;
+      placeAt(el, base.cx, base.baseY, 0);
+      entry = CARD_REGISTRY[key] = { el, cardData: card };
     }
-    entry.dispPos = dispPos;
+    entry.cardData = card;
+    const el = entry.el;
+    const legal = HAND.legal.has(key);
+    el.classList.remove('small', 'trick-card-anim', 'flipped');
+    el.classList.add('my-card');
+    el.classList.toggle('trump-suit', !!trump && card.s === trump);
+    el.classList.toggle('received-anim', receivedKeys.includes(key));
+    el.classList.toggle('selected-anim', clickable && selKeys.includes(key));
+    el.classList.toggle('legal-anim', clickable && legal);
+    el.classList.toggle('pick-anim', clickable && mode === 'select');
+    el.classList.toggle('disabled-anim', clickable && !legal);     // dim ONLY what can't be played now
+    el.tabIndex = clickable && legal ? 0 : -1;
+    el.setAttribute('aria-disabled', String(!(clickable && legal)));
+    el.setAttribute('aria-label', cardLabel(card) +
+      (trump && card.s === trump ? ', trump' : '') +
+      (clickable && selKeys.includes(key) ? ', selected' : '') +
+      (clickable && !legal ? ', not playable' : ''));
+    if (mode === 'select') el.setAttribute('aria-pressed', String(selKeys.includes(key)));
+    else el.removeAttribute('aria-pressed');
 
-    const p     = positions[i];
-    const isSel = selKeys.includes(key);
+    const p = positions[i];
+    el.style.zIndex = 30 + i;
+    if (instant) { el._anim?.cancel(); placeAt(el, p.x, p.y, p.rot); }
+    else animMoveTo(el, p.x, p.y, p.rot, { duration: 240, delay: i * 10 });
+  });
 
-    // Remove old listeners by cloning
-    const newEl = entry.el.cloneNode(true);
-    entry.el.replaceWith(newEl);
-    entry.el = newEl;
-    CARD_REGISTRY[key].el = newEl;
+  if (hadFocus) (CARD_REGISTRY[hadFocus] && HAND.order.includes(hadFocus)
+    ? CARD_REGISTRY[hadFocus].el : null)?.focus({ preventScroll: true });
+}
 
-    // Mark trump suit cards
-    const isTrump = typeof V !== 'undefined' && V && V.trump && card.s === V.trump;
-    newEl.classList.toggle('trump-suit', !!isTrump);
-    newEl.classList.toggle('received-anim', receivedKeys.includes(key));
+// ── Opponents' hands (face-down) ─────────────────────────────
 
-    const liftExtra = isSel ? -10 : 0;
-    animMoveTo(newEl, p.x, p.y + liftExtra, p.rot, {
-      duration: 220,
-      easing: 'cubic-bezier(0.34,1.56,0.64,1)',
-      delay: i * 12,
-      zIndex: 30 + i,
-    });
+const OPP_STUBS = { west: [], north: [], east: [] };
+const OPP_STAMP = { west: '', north: '', east: '' };
 
-    // Only my own hand (displayed at south) is ever interactive
-    const isActiveSeat = dispPos === 'south';
-    if (isActiveSeat) {
-      newEl.style.pointerEvents = 'auto';
-      const isLegal = legalKeys.length === 0 || legalKeys.includes(key);
-      newEl.classList.toggle('disabled-anim', !isLegal || !clickable);
-      newEl.classList.toggle('legal-anim', isLegal && clickable);
-      newEl.classList.toggle('selected-anim', isSel);
+function rebuildOppStubs(dispPos, count, instant) {
+  const stamp = count + '@' + LAYOUT.version;
+  const stubs = OPP_STUBS[dispPos];
+  if (OPP_STAMP[dispPos] === stamp && stubs.length === count && stubs.every(e => e.isConnected)) return;
+  OPP_STAMP[dispPos] = stamp;
+  while (stubs.length > count) stubs.pop().remove();
+  const base = getHandBaseline(dispPos);
+  while (stubs.length < count) {
+    const el = createCardBack(true);
+    el.dataset.stub = dispPos;
+    animLayer.appendChild(el);
+    placeAt(el, base.cx, base.baseY, 0);
+    stubs.push(el);
+  }
+  const positions = fanPositions(count, dispPos);
+  stubs.forEach((el, i) => {
+    el.style.zIndex = 10 + i;
+    if (instant) { el._anim?.cancel(); placeAt(el, positions[i].x, positions[i].y, positions[i].rot); }
+    else animMoveTo(el, positions[i].x, positions[i].y, positions[i].rot, { duration: 220 });
+  });
+}
 
-      if (clickable && isLegal && onCardClick) {
-        newEl.style.cursor = 'pointer';
-        newEl.addEventListener('click', () => onCardClick(card));
-      }
+// ── Deal ─────────────────────────────────────────────────────
 
-      if (isLegal && clickable) {
-        setTimeout(() => attachHoverEffect(newEl, p, i, cardDataList.length), i * 12 + 250);
-      }
+async function animShuffle() {
+  if (!animScale()) return;
+  const tc = tableCenter();
+  const pile = document.createElement('div');
+  pile.className = 'deck-pile';
+  pile.style.left = (tc.x - LAYOUT.cw / 2) + 'px';
+  pile.style.top  = (tc.y - LAYOUT.ch / 2) + 'px';
+  animLayer.appendChild(pile);
+  const half = () => {
+    const h = document.createElement('div');
+    h.className = 'anim-card-back-flat';
+    h.innerHTML = `<div class="ac-back-pattern"></div>`;
+    return h;
+  };
+  for (let r = 0; r < 3; r++) {
+    const left = half(), right = half();
+    pile.replaceChildren(left, right);
+    const opt = { duration: 220 * animScale(), easing: 'ease-in-out' };
+    const a = left.animate([{ transform: 'none' }, { transform: 'translateX(-24%) rotate(-8deg)' }, { transform: 'none' }], opt);
+    right.animate([{ transform: 'none' }, { transform: 'translateX(24%) rotate(8deg)' }, { transform: 'none' }], opt);
+    await new Promise(res => { a.onfinish = a.oncancel = res; });
+    await animWait(50);
+  }
+  pile.remove();
+}
+
+/** Deal 12 cards to each seat. myHand = my cards (already sorted). */
+async function animDeal(myHand) {
+  clearAllCards();
+  const seats = ['south', 'west', 'north', 'east'];
+  if (!animScale()) return;                     // the caller lays the hands out directly
+
+  const tc = tableCenter();
+  const deck = document.createElement('div');
+  deck.className = 'deck-pile';
+  deck.style.left = (tc.x - LAYOUT.cw / 2) + 'px';
+  deck.style.top  = (tc.y - LAYOUT.ch / 2) + 'px';
+  deck.innerHTML = `<div class="anim-card-back-flat"><div class="ac-back-pattern"></div></div>`;
+  animLayer.appendChild(deck);
+
+  const flights = [];
+  const interval = 52 * animScale();
+  for (let n = 0; n < 48; n++) {
+    const dp = seats[n % 4];
+    const i  = Math.floor(n / 4);
+    let el;
+    if (dp === 'south' && myHand[i]) {
+      el = createCardEl(myHand[i], true);
+      CARD_REGISTRY[cardKey(myHand[i])] = { el, cardData: myHand[i] };
     } else {
-      newEl.style.pointerEvents = 'none';
+      el = createCardBack(true);
+      el.dataset.stub = dp;
+      OPP_STUBS[dp].push(el);
     }
-  });
-
-  // Rebuild back-card stubs for opponent seats
-  if (dispPos !== 'south') {
-    rebuildOppStubs(dispPos, cardDataList.length);
+    animLayer.appendChild(el);
+    placeAt(el, tc.x, tc.y, 0);
+    const base = getHandBaseline(dp);
+    flights.push(animMoveTo(el, base.cx + (Math.random() - 0.5) * 6, base.baseY + (Math.random() - 0.5) * 6, 0,
+      { duration: 260, easing: 'cubic-bezier(0.25,0.46,0.45,0.94)', zIndex: 25 + n }));
+    await wait(interval);
   }
+  await Promise.all(flights);
+  deck.remove();
+  for (const dp of ['west', 'north', 'east']) OPP_STAMP[dp] = '';
 }
 
-function rebuildOppStubs(dispPos, count) {
-  // Remove old stubs
-  animLayer.querySelectorAll(`[data-stub^="${dispPos}-"]`).forEach(e => e.remove());
+// ── Play / sweep ─────────────────────────────────────────────
 
-  const baseline  = getHandBaseline(dispPos);
-  const positions = fanPositions(count, baseline.cx, baseline.baseY, dispPos);
-
-  for (let i = 0; i < count; i++) {
-    const el = createCardBack();
-    el.dataset.stub = `${dispPos}-${i}`;
-    el.style.zIndex = 28 + i;
-    el.style.left   = (positions[i].x - CARD_W/2) + 'px';
-    el.style.top    = (positions[i].y - CARD_H/2) + 'px';
-    el.style.transform = `rotate(${positions[i].rot}deg)`;
+async function animPlayCard(card, fromDispPos, instant) {
+  const key = cardKey(card);
+  let entry = CARD_REGISTRY[key];
+  if (!entry) {
+    // an opponent's card appears face-down at their seat and turns over in flight
+    const el = createCardEl(card, !instant);
+    const base = getHandBaseline(fromDispPos);
     animLayer.appendChild(el);
+    placeAt(el, base.cx, base.baseY, 0, instant ? 1 : 0.6);
+    entry = CARD_REGISTRY[key] = { el, cardData: card };
   }
-}
-
-// ── PLAY CARD ANIMATION ───────────────────────────────────────
-
-async function animPlayCard(card, fromDispPos) {
-  const key   = cardKey(card);
-  const entry = CARD_REGISTRY[key];
-  let el      = entry?.el;
-
-  // If no element exists (opponent card), spawn one from their seat
-  if (!el) {
-    el = createCardEl(card, fromDispPos !== 'south'); // face-down if opponent
-    const baseline = getHandBaseline(fromDispPos);
-    el.style.left  = (baseline.cx - CARD_W/2) + 'px';
-    el.style.top   = (baseline.baseY - CARD_H/2) + 'px';
-    el.style.transform = 'rotate(0deg)';
-    el.style.zIndex    = 50;
-    animLayer.appendChild(el);
-    CARD_REGISTRY[key] = { el, cardData: card, dispPos: fromDispPos };
-  }
-
-  el.style.pointerEvents = 'none';
-  el.style.transition    = '';
-  el.style.zIndex        = 60;
-
-  // Target: center of trick slot
-  const slot = getTrickSlotRect(fromDispPos);
-  const tx   = slot.x + slot.w / 2;
-  const ty   = slot.y + slot.h / 2;
-
-  await new Promise(resolve => {
-    animMoveTo(el, tx, ty, 0, {
-      duration: 340,
-      easing: 'cubic-bezier(0.22,1,0.36,1)',
-      zIndex: 60,
-      onComplete: resolve,
-    });
-  });
-
-  // Flip face up if it was face down
-  if (el.classList.contains('flipped')) {
-    await flipCard(el, true, 260);
-  }
-
+  const el = entry.el;
+  el.classList.remove('my-card', 'legal-anim', 'pick-anim', 'disabled-anim', 'selected-anim', 'armed-anim', 'received-anim');
   el.classList.add('trick-card-anim');
+  el.tabIndex = -1;
+  el.setAttribute('aria-disabled', 'true');
+  if (HAND.armed === key) HAND.armed = null;
+  const slot = trickSlot(fromDispPos);
+  if (instant) { el._anim?.cancel(); el.classList.remove('flipped'); el.style.zIndex = 60; placeAt(el, slot.x, slot.y, 0); return el; }
+  const move = animMoveTo(el, slot.x, slot.y, 0, { duration: 330, zIndex: 60 });
+  if (el.classList.contains('flipped')) await Promise.all([move, flipCard(el, true, 240)]);
+  else await move;
   return el;
 }
 
-// ── TRICK SWEEP ANIMATION ─────────────────────────────────────
-
-async function animTrickSweep(winnerDispPos, trickCardKeys) {
-  const target   = getHandBaseline(winnerDispPos);
-  const promises = [];
-
-  trickCardKeys.forEach((key, i) => {
-    const entry = CARD_REGISTRY[key];
-    if (!entry) return;
-    const el = entry.el;
-
-    el.classList.remove('trick-card-anim');
-
-    // Brief pause then fly to winner
-    const p = new Promise(resolve => {
-      setTimeout(() => {
-        // Flash effect
-        el.classList.add('trick-win-flash');
-        setTimeout(() => el.classList.remove('trick-win-flash'), 400);
-
-        animMoveTo(el, target.cx + (Math.random()-0.5)*20, target.baseY, 0, {
-          duration: 480,
-          easing: 'cubic-bezier(0.4,0,0.2,1)',
-          zIndex: 55,
-          scaleEnd: 0,
-          onComplete: () => {
-            el.remove();
-            delete CARD_REGISTRY[key];
-            resolve();
-          }
-        });
-      }, i * 40);
-    });
-    promises.push(p);
-  });
-
-  await Promise.all(promises);
-}
-
-// ── PASS CARDS ANIMATION (my own selected cards fly away) ────
-
-async function animPassCards(cards, fromDispPos, toDispPos) {
-  const toBaseline = getHandBaseline(toDispPos);
-  const promises   = [];
-
-  cards.forEach((card, i) => {
-    const key   = cardKey(card);
-    const entry = CARD_REGISTRY[key];
-    if (!entry) return;
-    const el = entry.el;
-    el.style.zIndex = 70 + i;
-    el.style.pointerEvents = 'none';
-
-    const p = new Promise(resolve => {
-      setTimeout(() => {
-        animMoveTo(el, toBaseline.cx + (i-1)*20, toBaseline.baseY, 0, {
-          duration: 500,
-          easing: 'cubic-bezier(0.22,1,0.36,1)',
-          onComplete: () => {
-            // Flip face-down as it arrives (receiver's hand is hidden from us)
-            flipCard(el, false, 200).then(() => {
-              el.remove();
-              delete CARD_REGISTRY[key];
-              resolve();
-            });
-          }
-        });
-      }, i * 80);
-    });
-    promises.push(p);
-  });
-
-  await Promise.all(promises);
-}
-
-// ── FLY CARD BACKS (observed pass between two other players) ─
-
-async function animFlyBacks(fromDispPos, toDispPos, n) {
-  const from = getHandBaseline(fromDispPos);
-  const to   = getHandBaseline(toDispPos);
-  const promises = [];
-  for (let i = 0; i < n; i++) {
-    const el = createCardBack();
-    el.style.left   = (from.cx - CARD_W/2 + (i-1)*14) + 'px';
-    el.style.top    = (from.baseY - CARD_H/2) + 'px';
-    el.style.zIndex = 70 + i;
-    animLayer.appendChild(el);
-    promises.push(new Promise(resolve => {
-      setTimeout(() => {
-        animMoveTo(el, to.cx + (i-1)*14, to.baseY, 0, {
-          duration: 500,
-          easing: 'cubic-bezier(0.22,1,0.36,1)',
-          onComplete: () => { el.remove(); resolve(); }
-        });
-      }, i * 90);
-    }));
+/** Mark the winning card, then gather the trick toward the winner */
+async function animTrickSweep(winnerDispPos, trickCardKeys, winnerKey) {
+  const target = getHandBaseline(winnerDispPos);
+  const els = trickCardKeys.map(k => CARD_REGISTRY[k]?.el).filter(Boolean);
+  if (animScale()) {
+    CARD_REGISTRY[winnerKey]?.el.classList.add('trick-win-flash');
+    await animWait(380);
+    await Promise.all(els.map((el, i) =>
+      animMoveTo(el, target.cx, target.baseY, 0, { duration: 420, delay: i * 35, easing: 'cubic-bezier(0.4,0,0.2,1)', scaleEnd: 0.2, zIndex: 55 })));
   }
-  await Promise.all(promises);
+  for (const k of trickCardKeys) {
+    CARD_REGISTRY[k]?.el.remove();
+    delete CARD_REGISTRY[k];
+  }
 }
 
-// ── UTILITY ───────────────────────────────────────────────────
+/** Highlight the card currently winning the trick on the table */
+function markTrickWinner(winnerKey) {
+  animLayer.querySelectorAll('.trick-card-anim.winning').forEach(e => e.classList.remove('winning'));
+  if (winnerKey) CARD_REGISTRY[winnerKey]?.el.classList.add('winning');
+}
+
+/** Put the cards of the current trick back on their slots (after a resize) */
+function placeTrickCards(trick, toDisplay) {
+  for (const t of trick) {
+    const el = CARD_REGISTRY[cardKey(t.card)]?.el;
+    if (!el) continue;
+    el._anim?.cancel();
+    const slot = trickSlot(toDisplay(t.seat));
+    placeAt(el, slot.x, slot.y, 0);
+  }
+}
+
+// ── Passing ──────────────────────────────────────────────────
+
+/** My own selected cards fly to another seat, turning face-down on the way */
+async function animPassCards(cards, toDispPos) {
+  const to = getHandBaseline(toDispPos);
+  await Promise.all(cards.map(async (card, i) => {
+    const key = cardKey(card);
+    const el = CARD_REGISTRY[key]?.el;
+    if (!el) return;
+    el.classList.remove('my-card', 'legal-anim', 'pick-anim', 'selected-anim', 'armed-anim');
+    el.tabIndex = -1;
+    if (animScale()) {
+      await Promise.all([
+        animMoveTo(el, to.cx + (i - 1) * LAYOUT.ocw * 0.3, to.baseY, 0, { duration: 480, delay: i * 70, zIndex: 70 + i, scaleEnd: 0.6 }),
+        wait(i * 70 * animScale()).then(() => flipCard(el, false, 300)),
+      ]);
+    }
+    el.remove();
+    delete CARD_REGISTRY[key];
+  }));
+}
+
+/** Face-down cards fly between two seats (a pass I can only watch) */
+async function animFlyBacks(fromDispPos, toDispPos, n) {
+  if (!animScale()) return;
+  const from = getHandBaseline(fromDispPos), to = getHandBaseline(toDispPos);
+  const jobs = [];
+  for (let i = 0; i < n; i++) {
+    const el = createCardBack(true);
+    animLayer.appendChild(el);
+    const dx = (i - (n - 1) / 2) * LAYOUT.ocw * 0.3;
+    placeAt(el, from.cx + dx, from.baseY, 0);
+    jobs.push(animMoveTo(el, to.cx + dx, to.baseY, 0, { duration: 480, delay: i * 80, zIndex: 70 + i })
+      .then(() => el.remove()));
+  }
+  await Promise.all(jobs);
+}
+
+// ── Misc ─────────────────────────────────────────────────────
+
+function animTrumpBurst(suit) {
+  if (!animScale()) return;
+  const tc = tableCenter();
+  const burst = document.createElement('div');
+  burst.className = 'trump-burst suit-' + suit;
+  burst.style.left = tc.x + 'px';
+  burst.style.top  = tc.y + 'px';
+  burst.textContent = SUIT_SYM[suit];
+  burst.setAttribute('aria-hidden', 'true');
+  animLayer.appendChild(burst);
+  const a = burst.animate([
+    { transform: 'translate(-50%,-50%) scale(0)', opacity: 0 },
+    { transform: 'translate(-50%,-50%) scale(1.4)', opacity: 1, offset: 0.4 },
+    { transform: 'translate(-50%,-50%) scale(1)', opacity: 0.9, offset: 0.6 },
+    { transform: 'translate(-50%,-50%) scale(0.8)', opacity: 0 },
+  ], { duration: 900 * animScale(), easing: 'cubic-bezier(0.22,1,0.36,1)', fill: 'forwards' });
+  a.onfinish = a.oncancel = () => burst.remove();
+}
 
 function clearAllCards() {
-  animLayer.querySelectorAll('.anim-card, .deck-pile').forEach(e => e.remove());
+  if (!animLayer) return;
+  animLayer.querySelectorAll('.anim-card, .deck-pile, .trump-burst').forEach(e => e.remove());
   for (const key in CARD_REGISTRY) delete CARD_REGISTRY[key];
-  animLayer.querySelectorAll('[data-stub]').forEach(e => e.remove());
+  for (const dp of ['west', 'north', 'east']) { OPP_STUBS[dp] = []; OPP_STAMP[dp] = ''; }
+  HAND.order = []; HAND.legal = new Set(); HAND.armed = null;
 }
 
 /** Remove registered card elements whose keys are not in `validKeys`,
@@ -731,85 +689,4 @@ function cleanupRegistry(validKeys) {
     const k = el.dataset.key;
     if (!CARD_REGISTRY[k] || CARD_REGISTRY[k].el !== el) el.remove();
   });
-}
-
-function getCardEl(key) {
-  return CARD_REGISTRY[key]?.el || null;
-}
-
-function removeCardEl(key) {
-  const entry = CARD_REGISTRY[key];
-  if (entry) { entry.el.remove(); delete CARD_REGISTRY[key]; }
-}
-
-function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
-
-// ── SHUFFLE ANIMATION (before deal) ──────────────────────────
-
-async function animShuffle() {
-  const tc = tableCenter();
-  const pile = document.createElement('div');
-  pile.style.cssText = `position:absolute; left:${tc.x-CARD_W/2}px; top:${tc.y-CARD_H/2}px;
-    width:${CARD_W}px; height:${CARD_H}px; z-index:30;`;
-  animLayer.appendChild(pile);
-
-  // Create two half-decks
-  const makeHalf = () => {
-    const h = document.createElement('div');
-    h.className = 'anim-card-back-flat';
-    h.style.cssText = `position:absolute; inset:0; border-radius:5px;`;
-    h.innerHTML = `<div class="ac-back-pattern"></div>`;
-    return h;
-  };
-
-  for (let r = 0; r < 3; r++) {
-    // Left split
-    const left  = makeHalf();
-    const right = makeHalf();
-    pile.innerHTML = '';
-    pile.appendChild(left); pile.appendChild(right);
-
-    await new Promise(res => {
-      const a1 = left.animate([
-        { transform: 'translateX(0) rotate(0deg)' },
-        { transform: 'translateX(-20px) rotate(-8deg)' },
-        { transform: 'translateX(0) rotate(0deg)' },
-      ], { duration: 220, easing: 'ease-in-out', fill: 'forwards' });
-      const a2 = right.animate([
-        { transform: 'translateX(0) rotate(0deg)' },
-        { transform: 'translateX(20px) rotate(8deg)' },
-        { transform: 'translateX(0) rotate(0deg)' },
-      ], { duration: 220, easing: 'ease-in-out', fill: 'forwards' });
-      a1.onfinish = res;
-    });
-    await wait(60);
-  }
-  pile.remove();
-}
-
-// ── TRUMP REVEAL BURST ────────────────────────────────────────
-
-function animTrumpBurst(suit) {
-  const tc     = tableCenter();
-  const sym    = SUIT_SYM[suit];
-  const isRed  = RED_SUITS.has(suit);
-  const burst  = document.createElement('div');
-  burst.style.cssText = `
-    position:absolute; left:${tc.x}px; top:${tc.y}px;
-    font-size:5rem; color:${isRed?'#ff6060':'#f2ead8'};
-    transform:translate(-50%,-50%) scale(0);
-    pointer-events:none; z-index:80;
-    text-shadow: 0 0 40px ${isRed?'rgba(255,80,80,0.8)':'rgba(242,234,216,0.8)'};
-    transition: none;
-  `;
-  burst.textContent = sym;
-  animLayer.appendChild(burst);
-
-  burst.animate([
-    { transform: 'translate(-50%,-50%) scale(0)', opacity: 0 },
-    { transform: 'translate(-50%,-50%) scale(1.4)', opacity: 1, offset: 0.4 },
-    { transform: 'translate(-50%,-50%) scale(1)', opacity: 0.9, offset: 0.6 },
-    { transform: 'translate(-50%,-50%) scale(0.8)', opacity: 0 },
-  ], { duration: 900, easing: 'cubic-bezier(0.22,1,0.36,1)', fill: 'forwards' })
-    .onfinish = () => burst.remove();
 }

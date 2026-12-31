@@ -7,16 +7,17 @@ const SUITS  = ['S','H','D','C'];          // Spades Hearts Diamonds Clubs
 const RANKS  = ['A','10','K','Q','J','9']; // high→low display order
 const SUIT_SYM = { S:'♠', H:'♥', D:'♦', C:'♣' };
 const SUIT_NAME = { S:'Spades', H:'Hearts', D:'Diamonds', C:'Clubs' };
-const RED_SUITS = new Set(['H','D']);
+
+// Display order for a sorted hand: black and red alternate so same-coloured
+// suits never sit side by side
+const SORT_SUITS = ['S','H','C','D'];
 
 // Rank order for trick-taking (higher index wins within suit)
 const RANK_ORDER = { '9':0, 'J':1, 'Q':2, 'K':3, '10':4, 'A':5 };
 
-// Counters: aces, tens and kings taken in tricks are worth 1 point each.
-// 24 counters + 1 for the last trick = 25 points in play per hand.
+// Counters: aces, tens and kings taken in tricks are worth 1 point each
+// (24 in the deck); the last trick adds the bonus set in the house rules.
 const TRICK_PTS = { A:1, '10':1, K:1, Q:0, J:0, '9':0 };
-const LAST_TRICK_BONUS = 1;
-const POINTS_PER_HAND  = 25;
 
 function makeDeck() {
   const d = [];
@@ -51,21 +52,20 @@ function indexOfCard(list, card) {
 }
 
 /** Sort hand: suits grouped, within suit by rank desc.
- *  If trump is set, trump suit moves to the right end. */
+ *  If trump is set, the trump suit moves to the right end and the side suits
+ *  are ordered so that colours still alternate. */
 function sortHand(hand, trump) {
-  hand.sort((a, b) => {
-    if (trump) {
-      const aT = a.s === trump ? 1 : 0;
-      const bT = b.s === trump ? 1 : 0;
-      if (aT !== bT) return aT - bT;
-    }
-    if (a.s !== b.s) return SUITS.indexOf(a.s) - SUITS.indexOf(b.s);
-    return RANK_ORDER[b.r] - RANK_ORDER[a.r];
-  });
+  let order = SORT_SUITS;
+  if (trump) {
+    const red  = s => s === 'H' || s === 'D';
+    const side = SORT_SUITS.filter(s => s !== trump);
+    const same = side.find(s => red(s) === red(trump));
+    const opp  = side.filter(s => s !== same);
+    order = [opp[0], same, opp[1], trump];
+  }
+  hand.sort((a, b) => a.s !== b.s ? order.indexOf(a.s) - order.indexOf(b.s)
+                                  : RANK_ORDER[b.r] - RANK_ORDER[a.r]);
 }
-
-/** Return all cards from hand that match suit s */
-function ofSuit(hand, s) { return hand.filter(c => c.s === s); }
 
 /** Can card `c` beat current winner `best` given trump?
  *  Identical cards: the first one played wins (strict > comparison). */
