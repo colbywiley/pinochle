@@ -11,10 +11,13 @@ concurrency:
 permissions:
   contents: read
 
+# Three jobs side by side: the two long suites (rules, practice game) each
+# take several minutes, so running them in parallel halves the wait.
 jobs:
-  test:
+  rules:
+    name: Lint, rules and scoring
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -26,10 +29,36 @@ jobs:
         run: npm run lint
       - name: Rules, scoring and full computer-played games
         run: npm run test:sim
+
+  practice:
+    name: Practice game in a browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
       - name: Practice game in a browser (mouse, keyboard, touch, resume)
         run: npm run test:e2e
+
+  table:
+    name: Four players and video
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
       - name: Four-seat table over a stubbed network
         run: npm run test:multi
       - name: Real WebRTC with a local PeerServer and a fake camera
