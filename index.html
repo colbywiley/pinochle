@@ -268,6 +268,19 @@
     <!-- one line saying whose move it is and what you may play -->
     <div id="hint-pill" role="status" aria-live="polite"></div>
 
+    <!-- the meld, laid out on the table before the first trick -->
+    <div id="meld-board" role="group" aria-labelledby="meld-title">
+      <div class="mb-head">
+        <h2 id="meld-title">Meld</h2>
+        <div class="mb-ready">
+          <span id="meld-wait" role="status"></span>
+          <button class="btn" type="button" id="meld-ready-btn" data-action="meldReady">Ready to Play →</button>
+        </div>
+      </div>
+      <div id="meld-spreads"></div>
+      <div id="meld-note"></div>
+    </div>
+
     <!-- PASS PANEL (bidder's partner) -->
     <div id="pass-panel" class="table-panel" style="display:none" role="group" aria-labelledby="pass-title">
       <div class="pass-title" id="pass-title"></div>
@@ -301,18 +314,6 @@
 </div>
 
 <!-- ═══════ MODALS ═══════ -->
-
-<!-- MELD -->
-<div class="modal" id="meld-modal" role="dialog" aria-modal="true" aria-labelledby="meld-title">
-  <div class="modal-box wide">
-    <h2 class="modal-title" id="meld-title">Meld</h2>
-    <div id="meld-modal-content"></div>
-    <div id="meld-modal-note" class="modal-note"></div>
-    <div class="modal-actions">
-      <button class="btn" type="button" id="meld-ready-btn" data-action="closeMeldModal">Ready to Play →</button>
-    </div>
-  </div>
-</div>
 
 <!-- ROUND OVER -->
 <div class="modal" id="round-modal" role="dialog" aria-modal="true" aria-labelledby="round-title">

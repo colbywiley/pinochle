@@ -46,9 +46,13 @@ function computeLayout() {
   if (!W || !H) return;
   const topBar = document.getElementById('top-bar')?.offsetHeight || 46;
   const portrait = W < H * 1.05;
+  // on an upright phone the hand spans the screen, so it sits above the
+  // camera and microphone buttons instead of underneath them
+  const cam = document.getElementById('cam-controls');
+  const camRoom = portrait && cam && cam.offsetHeight ? cam.offsetHeight + 8 : 0;
 
   // one card width drives everything
-  let cw = portrait ? Math.min(W / 6.6, (H - topBar) / 11.5)
+  let cw = portrait ? Math.min(W / 6.6, (H - topBar - camRoom) / 11.5)
                     : Math.min(W / 13.5, (H - topBar) / 8.5);
   cw = Math.round(clampNum(cw, 36, 112));
   const ch = Math.round(cw * 1.5);
@@ -57,7 +61,7 @@ function computeLayout() {
 
   const pad = Math.round(clampNum(cw * 0.12, 6, 14));
   // the outer cards of the fan are tilted, so their corners hang a little lower
-  const handY   = H - pad - ch / 2 - Math.round(cw * 0.2);
+  const handY   = H - pad - ch / 2 - Math.round(cw * 0.2) - camRoom;
   const handTop = handY - ch / 2 - ch * 0.26;            // room for the arc and the lift
   const northBottom = topBar + pad + och + Math.round(cw * 0.5);
   const hintH = Math.round(clampNum(cw * 0.5, 26, 40));
@@ -67,7 +71,7 @@ function computeLayout() {
   const cy = Math.round((northBottom + (handTop - band)) / 2);
   const cx = Math.round(W / 2);
 
-  const changed = LAYOUT.W !== W || LAYOUT.H !== H || LAYOUT.cw !== cw || LAYOUT.topBar !== topBar;
+  const changed = LAYOUT.W !== W || LAYOUT.H !== H || LAYOUT.cw !== cw || LAYOUT.topBar !== topBar || LAYOUT.handY !== handY;
   Object.assign(LAYOUT, { W, H, topBar, cw, ch, ocw, och, cx, cy, handY, handTop, portrait, pad, hintH });
   if (changed) LAYOUT.version++;
   CARD_W = cw; CARD_H = ch;
@@ -80,6 +84,7 @@ function computeLayout() {
   st.setProperty('--mid-x', cx + 'px');
   st.setProperty('--mid-y', cy + 'px');
   st.setProperty('--hand-top', Math.round(handTop) + 'px');
+  st.setProperty('--felt-bottom', Math.round(handTop - band) + 'px');   // the table above my hand and its hint
   st.setProperty('--hint-y', Math.round(handTop - band + hintH / 2 - 2) + 'px');
   st.setProperty('--north-y', (topBar + pad) + 'px');
   st.setProperty('--side-x', (pad + och + 6) + 'px');
@@ -153,14 +158,36 @@ const reducedMotionQuery = typeof matchMedia === 'function'
 
 /** Multiplier for every duration: 0 = place things instantly */
 function animScale() {
+  if (typeof document !== 'undefined' && document.hidden) return 0;   // nobody is watching
   if (reducedMotionQuery && reducedMotionQuery.matches) return 0;
   const p = (typeof V !== 'undefined' && V && V.rules && V.rules.pace) || 'normal';
   return p === 'fast' ? 0.55 : p === 'relaxed' ? 1.15 : 1;
 }
 
 function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// A hidden tab's animation clock stands still and its timers crawl. Whatever
+// is in flight when the tab is hidden is finished on the spot, so the table
+// never falls behind (or stalls) while nobody is looking at it.
+const IN_FLIGHT = new Set();          // each entry finishes one pause or animation
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) return;
+    for (const finish of [...IN_FLIGHT]) { try { finish(); } catch {} }
+    IN_FLIGHT.clear();
+  });
+}
+
 /** A pause that shrinks with the pace and vanishes under reduced motion */
-function animWait(ms) { const s = animScale(); return s ? wait(ms * s) : Promise.resolve(); }
+function animWait(ms) {
+  const s = animScale();
+  if (!s) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); IN_FLIGHT.delete(done); resolve(); };
+    const timer = setTimeout(done, ms * s);
+    IN_FLIGHT.add(done);
+  });
+}
 
 // ── Layer + card registry ────────────────────────────────────
 
@@ -295,9 +322,10 @@ function animMoveTo(el, x, y, rot, opts = {}) {
   el._anim = anim;
   placeAt(el, x, y, rot, scaleEnd);          // the resting state, under the animation
   return new Promise(resolve => {
-    const done = () => { if (el._anim === anim) { el._anim = null; } try { anim.cancel(); } catch {} resolve(); };
+    const done = () => { IN_FLIGHT.delete(done); if (el._anim === anim) { el._anim = null; } try { anim.cancel(); } catch {} resolve(); };
     anim.onfinish = done;
-    anim.oncancel = () => resolve();
+    anim.oncancel = () => { IN_FLIGHT.delete(done); resolve(); };
+    IN_FLIGHT.add(done);
   });
 }
 
@@ -311,16 +339,28 @@ function flipCard(el, faceUp = true, duration = 260) {
     return Promise.resolve();
   }
   return new Promise(resolve => {
+    let a2 = null, settled = false;
+    const end = () => {
+      if (settled) return;
+      settled = true;
+      IN_FLIGHT.delete(end);
+      el.classList.toggle('flipped', !faceUp);
+      try { a1.cancel(); } catch {}
+      try { a2?.cancel(); } catch {}
+      resolve();
+    };
     const a1 = inner.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0.02)' }],
       { duration: duration * s / 2, easing: 'ease-in', fill: 'forwards' });
     a1.onfinish = () => {
+      if (settled) return;
       el.classList.toggle('flipped', !faceUp);
-      const a2 = inner.animate([{ transform: 'scaleX(0.02)' }, { transform: 'scaleX(1)' }],
+      a2 = inner.animate([{ transform: 'scaleX(0.02)' }, { transform: 'scaleX(1)' }],
         { duration: duration * s / 2, easing: 'ease-out' });
       a1.cancel();
-      a2.onfinish = a2.oncancel = () => resolve();
+      a2.onfinish = a2.oncancel = end;
     };
-    a1.oncancel = () => resolve();
+    a1.oncancel = () => { if (!a2) end(); };
+    IN_FLIGHT.add(end);
   });
 }
 
@@ -400,7 +440,7 @@ function focusHand() {
  *   onCardClick(card);  instant — place without animating
  */
 function rebuildHandFan(dispPos, cardDataList, opts = {}) {
-  const { selKeys = [], legalKeys = [], receivedKeys = [], clickable = false,
+  const { selKeys = [], legalKeys = [], receivedKeys = [], raisedKeys = [], clickable = false,
           mode = 'idle', onCardClick = null, instant = false } = opts;
   const positions = fanPositions(cardDataList.length, dispPos);
   const base = getHandBaseline(dispPos);
@@ -431,6 +471,7 @@ function rebuildHandFan(dispPos, cardDataList, opts = {}) {
     el.classList.add('my-card');
     el.classList.toggle('trump-suit', !!trump && card.s === trump);
     el.classList.toggle('received-anim', receivedKeys.includes(key));
+    el.classList.toggle('raised-anim', raisedKeys.includes(key));
     el.classList.toggle('selected-anim', clickable && selKeys.includes(key));
     el.classList.toggle('legal-anim', clickable && legal);
     el.classList.toggle('pick-anim', clickable && mode === 'select');
@@ -439,6 +480,7 @@ function rebuildHandFan(dispPos, cardDataList, opts = {}) {
     el.setAttribute('aria-disabled', String(!(clickable && legal)));
     el.setAttribute('aria-label', cardLabel(card) +
       (trump && card.s === trump ? ', trump' : '') +
+      (receivedKeys.includes(key) ? ', new' : '') +
       (clickable && selKeys.includes(key) ? ', selected' : '') +
       (clickable && !legal ? ', not playable' : ''));
     if (mode === 'select') el.setAttribute('aria-pressed', String(selKeys.includes(key)));
@@ -503,7 +545,11 @@ async function animShuffle() {
     const opt = { duration: 220 * animScale(), easing: 'ease-in-out' };
     const a = left.animate([{ transform: 'none' }, { transform: 'translateX(-24%) rotate(-8deg)' }, { transform: 'none' }], opt);
     right.animate([{ transform: 'none' }, { transform: 'translateX(24%) rotate(8deg)' }, { transform: 'none' }], opt);
-    await new Promise(res => { a.onfinish = a.oncancel = res; });
+    await new Promise(res => {
+      const done = () => { IN_FLIGHT.delete(done); res(); };
+      a.onfinish = a.oncancel = done;
+      IN_FLIGHT.add(done);
+    });
     await animWait(50);
   }
   pile.remove();
@@ -524,7 +570,6 @@ async function animDeal(myHand) {
   animLayer.appendChild(deck);
 
   const flights = [];
-  const interval = 52 * animScale();
   for (let n = 0; n < 48; n++) {
     const dp = seats[n % 4];
     const i  = Math.floor(n / 4);
@@ -542,7 +587,7 @@ async function animDeal(myHand) {
     const base = getHandBaseline(dp);
     flights.push(animMoveTo(el, base.cx + (Math.random() - 0.5) * 6, base.baseY + (Math.random() - 0.5) * 6, 0,
       { duration: 260, easing: 'cubic-bezier(0.25,0.46,0.45,0.94)', zIndex: 25 + n }));
-    await wait(interval);
+    if (animScale()) await animWait(52);       // (a tab hidden mid-deal lays the rest down at once)
   }
   await Promise.all(flights);
   deck.remove();
@@ -563,7 +608,8 @@ async function animPlayCard(card, fromDispPos, instant) {
     entry = CARD_REGISTRY[key] = { el, cardData: card };
   }
   const el = entry.el;
-  el.classList.remove('my-card', 'legal-anim', 'pick-anim', 'disabled-anim', 'selected-anim', 'armed-anim', 'received-anim');
+  el.classList.remove('my-card', 'legal-anim', 'pick-anim', 'disabled-anim', 'selected-anim', 'armed-anim',
+                      'received-anim', 'raised-anim', 'trump-suit');      // a played card is just a card
   el.classList.add('trick-card-anim');
   el.tabIndex = -1;
   el.setAttribute('aria-disabled', 'true');
@@ -618,12 +664,13 @@ async function animPassCards(cards, toDispPos) {
     const key = cardKey(card);
     const el = CARD_REGISTRY[key]?.el;
     if (!el) return;
-    el.classList.remove('my-card', 'legal-anim', 'pick-anim', 'selected-anim', 'armed-anim');
+    el.classList.remove('my-card', 'legal-anim', 'pick-anim', 'selected-anim', 'armed-anim',
+                        'received-anim', 'raised-anim', 'trump-suit');
     el.tabIndex = -1;
     if (animScale()) {
       await Promise.all([
         animMoveTo(el, to.cx + (i - 1) * LAYOUT.ocw * 0.3, to.baseY, 0, { duration: 480, delay: i * 70, zIndex: 70 + i, scaleEnd: 0.6 }),
-        wait(i * 70 * animScale()).then(() => flipCard(el, false, 300)),
+        animWait(i * 70).then(() => flipCard(el, false, 300)),
       ]);
     }
     el.remove();

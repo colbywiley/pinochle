@@ -43,6 +43,7 @@ let replacedElsewhere = false;   // guest: this seat was opened in another tab
 const knocks = new Map();
 let knockSeq = 0;
 const turnedAway = new Set();    // tokens the host said no to (this game session)
+const ASKED_KEY = 'pinochle-asked';   // guest: the identity this tab last asked a table with
 // Host, lobby: the chair a guest was in when their connection closed, so a
 // refresh puts them back where the host seated them (token -> seat)
 const lobbySeatMemory = new Map();
@@ -62,7 +63,9 @@ const makeToken    = () => randomChars(20, 'abcdefghijklmnopqrstuvwxyz0123456789
 function cleanName(raw, fallback) {
   // no control characters, and none of the characters the table log uses
   // for seat placeholders ({south}, {plays|play}): a name is only ever text
-  const s = String(raw == null ? '' : raw).replace(/[\u0000-\u001f\u007f{}|]/g, '').trim().slice(0, 16);
+  // (nor the invisible characters that reorder the text around them)
+  const s = String(raw == null ? '' : raw)
+    .replace(/[\u0000-\u001f\u007f{}|\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 16);
   return s || fallback;
 }
 
@@ -100,8 +103,10 @@ async function createRoom() {
   lobbyBusy = true;
   myName = cleanName(document.getElementById('host-name').value, 'Host');
   rememberName(myName);
+  myName = uniqueName(myName, 'south');      // never the namesake of a computer player
   isHost = true;
   myPos  = 'south';
+  document.getElementById('resume-banner').style.display = 'none';   // (it comes back if this fails)
 
   setStatus('create', 'Setting up your table…');
   for (let attempt = 0; attempt < 4 && !peer; attempt++) {
@@ -113,6 +118,7 @@ async function createRoom() {
       if (e?.type !== 'unavailable-id' || attempt === 3) {
         setStatus('create', 'Could not reach the connection service — check your internet and try again.');
         isHost = false; myPos = null; lobbyBusy = false;
+        offerResume();
         return;
       }
     }
@@ -158,8 +164,13 @@ async function joinRoom(rejoin) {
     myName   = cleanName(document.getElementById('join-name').value, 'Player');
     roomCode = document.getElementById('room-input').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!roomCode) { setStatus('join', 'Enter the room code your host shared.'); return; }
+    // one identity per tab and table: a seat we held is ours again, and a
+    // host who said no is not asked a second time by pressing Join again
     const saved = storeGet(sessionStorage, CLIENT_SAVE_KEY);
-    myToken = (saved && saved.room === roomCode && saved.token) || makeToken();
+    const asked = storeGet(sessionStorage, ASKED_KEY);
+    myToken = (saved && saved.room === roomCode && saved.token) ||
+              (asked && asked.room === roomCode && asked.token) || makeToken();
+    storeSet(sessionStorage, ASKED_KEY, { room: roomCode, token: myToken });
   }
   rememberName(myName);
   lobbyBusy = true;
@@ -213,6 +224,19 @@ function onWaitingForHost() {
   // the same banner a rejoin uses gives them a way out
   document.getElementById('rejoin-text').textContent = `Asking to join table ${roomCode}…`;
   document.getElementById('rejoin-banner').style.display = 'flex';
+}
+
+/** Guest: the host has ended the table, so there is nothing to come back to */
+function onTableClosed() {
+  leaving = true;
+  storeDel(sessionStorage, CLIENT_SAVE_KEY);
+  storeDel(sessionStorage, ASKED_KEY);
+  if (pendingJoin) pendingJoin.resolve(false);
+  stopLocalMedia();
+  showReconnecting('The host has closed this table.', true);
+  const btn = document.getElementById('reconnect-retry');
+  btn.textContent = 'Back to the lobby';
+  btn.dataset.action = 'leaveTable';
 }
 
 /** Guest: this seat was just opened in another tab or window */
@@ -294,6 +318,7 @@ function openGuestLobby(rules) {
 function resetLobbyConnection() {
   const p = peer;
   peer = null; myPeerId = null; lobbyBusy = false; joined = false;
+  document.querySelector('.solo-bar').style.display = '';     // back in the lobby: practice is on offer again
   if (pendingJoin) pendingJoin.resolve(false);
   for (const k of Object.keys(dataConns)) delete dataConns[k];
   stopLocalMedia();      // never leave the camera on for a table we are not at
@@ -395,8 +420,24 @@ function renderKnocks() {
     }
     knocks.clear();
   }
+  // Only rebuild when it would look different: the table state goes out
+  // several times a second, and a button must not vanish under a finger.
+  const sig = JSON.stringify([[...knocks].map(([id, k]) => [id, k.name]),
+                              seats.map(p => [p, playerMap[p].name, !!playerMap[p].away])]);
+  if (bar.firstChild && bar.dataset.sig === sig) return;
+  bar.dataset.sig = sig;
   const had = bar.querySelectorAll('.knock').length;
+  const focused = bar.contains(document.activeElement) ? document.activeElement.dataset.arg : null;
   bar.textContent = '';
+  if (knocks.size) {
+    if (!had) bar.classList.add('collapsed');     // (only small screens act on this: see style.css)
+    const t = document.createElement('button');
+    t.type = 'button'; t.className = 'btn btn-sm knock-toggle';
+    t.textContent = knocks.size === 1 ? '1 player is asking to join' : `${knocks.size} players are asking to join`;
+    t.dataset.action = 'toggleKnocks'; t.dataset.arg = 'toggle';
+    t.setAttribute('aria-expanded', String(!bar.classList.contains('collapsed')));
+    bar.appendChild(t);
+  }
   for (const [id, k] of knocks) {
     const row = document.createElement('div');
     row.className = 'knock';
@@ -423,7 +464,15 @@ function renderKnocks() {
     bar.appendChild(row);
   }
   bar.classList.toggle('visible', knocks.size > 0);
+  if (focused) [...bar.querySelectorAll('button')].find(b => b.dataset.arg === focused)?.focus({ preventScroll: true });
   if (knocks.size > had) playSound('turn');
+}
+
+/** Host (small screens): open or fold the list of people waiting */
+function toggleKnocks() {
+  const bar = document.getElementById('knock-bar');
+  const folded = bar.classList.toggle('collapsed');
+  bar.querySelector('.knock-toggle')?.setAttribute('aria-expanded', String(!folded));
 }
 
 /** Host: put a guest on a chair and tell everyone */
@@ -547,7 +596,7 @@ function onConnClosed(conn) {
   delete dataConns['host'];
   if (pendingJoin) pendingJoin.resolve(false);   // an attempt riding on this connection is over
   if (leaving || replacedElsewhere) return;
-  if (joined) reconnectToHost();
+  if (joined && !joinRefusal) reconnectToHost();   // (a host who said no is not asked again)
 }
 
 let reconnecting = false;
@@ -582,6 +631,7 @@ function showReconnecting(text, gaveUp) {
   const retry = document.getElementById('reconnect-retry');
   retry.style.display = gaveUp ? 'inline-flex' : 'none';
   retry.textContent = 'Try again';
+  retry.dataset.action = 'retryReconnect';
   document.getElementById('reconnect-spinner').style.display = gaveUp ? 'none' : 'block';
   el.classList.add('visible');
 }
@@ -596,8 +646,12 @@ function retryReconnect() {
 
 /** Leave for good: forget the seat and go back to the lobby */
 function leaveTable() {
+  const guests = isHost && !soloMode ? Object.values(dataConns).concat([...knocks.values()].map(k => k.conn)) : [];
+  // the host leaving ends the table for everyone at it: make sure that is meant
+  if (guests.length && G && !G.winner && !window.confirm('Leaving closes this table for everyone. Leave?')) return;
   leaving = true;
   storeDel(sessionStorage, CLIENT_SAVE_KEY);
+  storeDel(sessionStorage, ASKED_KEY);
   // only a game that is actually running here is given up; backing out of a
   // lobby or the practice panel leaves any saved table resumable
   if (isHost && G) storeDel(localStorage, HOST_SAVE_KEY);
@@ -606,6 +660,10 @@ function leaveTable() {
     // tell the host we mean it, so nobody waits for us to come back
     sendConn(dataConns['host'], { action: 'leave' });
     setTimeout(go, 150);
+  } else if (guests.length) {
+    // tell the guests the table is gone, so nobody sits waiting for it to come back
+    for (const c of guests) sendConn(c, { type: 'closed' });
+    setTimeout(go, 300);
   } else go();
 }
 
@@ -732,7 +790,9 @@ function flushHostSave() {
 function loadHostSave() {
   const s = storeGet(localStorage, HOST_SAVE_KEY);
   if (!s || !s.G || !s.players || Date.now() - (s.savedAt || 0) > HOST_SAVE_MAX_AGE) return null;
-  if (!s.G.rules || !s.G.hands || s.G.winner) return null;
+  // (a finished practice game is not worth resuming; a finished table still
+  // has its players, who are waiting for the host to deal again)
+  if (!s.G.rules || !s.G.hands || (s.G.winner && s.solo)) return null;
   return s;
 }
 
@@ -928,6 +988,7 @@ function cancelRejoin() {
   leaving = true;
   joinAttempt++;             // a join still waiting for its peer must not carry on
   storeDel(sessionStorage, CLIENT_SAVE_KEY);
+  storeDel(sessionStorage, ASKED_KEY);
   document.getElementById('rejoin-banner').style.display = 'none';
   resetLobbyConnection();
   leaving = false;

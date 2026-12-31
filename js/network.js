@@ -207,19 +207,38 @@ function startHeartbeat() {
 
 /** Acquire camera + microphone (best effort, never blocks joining).
  *  Falls back to audio-only when the camera is missing or busy. */
+let mediaGen = 0;            // moves on whenever the camera is told to stop
+let mediaAsking = null;      // a request for the camera that has not been answered yet
+
 async function startLocalMedia() {
   if (localStream || !navigator.mediaDevices) return;
-  let stream = null;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia(MEDIA_CONSTRAINTS);
-  } catch (e) {
-    console.warn('Camera unavailable, trying audio only:', e && e.name);
+  if (mediaAsking) {
+    // one prompt at a time: wait for the open one, then see if it still applies
+    await mediaAsking;
+    return startLocalMedia();
+  }
+  const gen = mediaGen;
+  mediaAsking = (async () => {
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: MEDIA_CONSTRAINTS.audio });
-    } catch (e2) {
-      console.warn('Media unavailable:', e2 && e2.name);
-      return;
+      return await navigator.mediaDevices.getUserMedia(MEDIA_CONSTRAINTS);
+    } catch (e) {
+      console.warn('Camera unavailable, trying audio only:', e && e.name);
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: MEDIA_CONSTRAINTS.audio });
+      } catch (e2) {
+        console.warn('Media unavailable:', e2 && e2.name);
+        return null;
+      }
     }
+  })();
+  const stream = await mediaAsking;
+  mediaAsking = null;
+  if (!stream) return;
+  if (gen !== mediaGen) {
+    // the table was left (or the join failed) while the permission prompt was
+    // open: the camera must not come on for a table we are not at
+    stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+    return;
   }
   localStream = stream;
   for (const t of localStream.getVideoTracks()) {
@@ -240,11 +259,13 @@ async function startLocalMedia() {
     : 'No camera found — your microphone is shared with everyone at this table.';
   if (!hasVideo) document.getElementById('cam-btn')?.classList.add('off');
   document.getElementById('cam-controls').style.display = '';
+  if (typeof onResize === 'function') onResize();     // the hand makes room for the buttons
   connectVideoMesh();
 }
 
 /** Turn the camera and microphone off for good (leaving, failed join) */
 function stopLocalMedia() {
+  mediaGen++;
   if (localStream) localStream.getTracks().forEach(t => { try { t.stop(); } catch {} });
   localStream = null;
   for (const id of Object.keys(videoCalls)) { try { videoCalls[id].close(); } catch {} delete videoCalls[id]; }
@@ -254,6 +275,7 @@ function stopLocalMedia() {
   const cc = document.getElementById('cam-controls');
   if (cc) cc.style.display = 'none';
   document.getElementById('local-video-wrap')?.classList.remove('has-video');
+  if (typeof onResize === 'function') onResize();
 }
 
 /** Cap the outgoing video bitrate on a call (tiles are tiny — don't
@@ -285,6 +307,7 @@ function armTune(call) {
 
 /** A remote picture arrived (or changed) for this peer */
 function onRemoteStream(peerId, stream, call) {
+  if (call) call._up = true;
   callRetries[peerId] = 0;
   remoteStreams[peerId] = stream;
   const pos = seatOfPeer(peerId);
@@ -328,6 +351,8 @@ function ensureVideoCall(peerId, delay = 4000) {
   }, delay);
 }
 
+const CALL_SETUP_MS = 15000;    // how long a call may take to connect
+
 /** Re-establish a media call if it drops mid-session (bounded retries) */
 function wireCallLifecycle(call, peerId) {
   const onDrop = () => {
@@ -346,6 +371,17 @@ function wireCallLifecycle(call, peerId) {
   };
   call.on('close', onDrop);
   call.on('error', onDrop);
+  // A call that never connects (an answer lost on the way, a caller that was
+  // turned down) fires no event at all: give it up after a while and try again.
+  setTimeout(() => {
+    if (call._dropHandled || videoCalls[peerId] !== call) return;
+    const pc = call.peerConnection;
+    const up = pc && (pc.connectionState === 'connected' ||
+                      pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed');
+    if (up) return;
+    try { call.close(); } catch {}
+    onDrop();
+  }, CALL_SETUP_MS);
 }
 
 /** Register a call with a peer, closing any earlier one so streams never pile up */
@@ -359,8 +395,14 @@ function replaceCall(peerId, call) {
 function callPeer(remotePeerId, remotePos) {
   if (!localStream || !peer || peer.destroyed) return;
   let call = null;
-  try { call = peer.call(remotePeerId, localStream); } catch (e) { console.warn('call failed', e); }
+  // (asking to receive both kinds: a caller with only a microphone still
+  // gets everyone else's picture)
+  try {
+    call = peer.call(remotePeerId, localStream,
+      { constraints: { offerToReceiveAudio: true, offerToReceiveVideo: true } });
+  } catch (e) { console.warn('call failed', e); }
   if (!call) return;
+  call._outgoing = true;
   replaceCall(remotePeerId, call);
   sentStreamTo.add(remotePeerId);
   call.on('stream', stream => onRemoteStream(remotePeerId, stream, call));
@@ -380,7 +422,16 @@ function answerCall(call, isRetry) {
     else try { call.close(); } catch {}
     return;
   }
+  // Both of us rang at the same moment: if each kept the other's call and
+  // dropped its own, neither would be left. The lower id's call stands.
+  const mine = videoCalls[call.peer];
+  if (mine && mine._outgoing && !mine._up && myPeerId && myPeerId < call.peer) {
+    call._dropHandled = true;
+    try { call.close(); } catch {}
+    return;
+  }
   call.answer(localStream || undefined);
+  if (localStream) sentStreamTo.add(call.peer);      // they have our picture: no need to ring back
   replaceCall(call.peer, call);
   call.on('stream', stream => onRemoteStream(call.peer, stream, call));
   wireCallLifecycle(call, call.peer);

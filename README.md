@@ -22,9 +22,18 @@ computer, so any number of people from one to four can play.
 
 ### At the table
 
-- Cards you may legally play are lit; the rest are dimmed. A line above your
-  hand always says what is expected of you and why ("you're out of ♥: trump
-  it, and over-trump").
+- Cards you may legally play are lit; the rest are shaded and sit a little
+  lower. A line above your hand always says what is expected of you and why
+  ("you're out of ♥: trump it, and over-trump").
+- Once trump is named, every trump card in your hand is tinted gold. While
+  you are choosing trump your whole hand stays in view, and pointing at a
+  suit lifts those cards out of it.
+- Cards passed to you stand up out of your hand for a few seconds and stay
+  marked **NEW** until the first trick.
+- Before the first trick the **meld is laid out on the table**: the bid
+  winner's cards first, then round the table, each player's scoring cards
+  with every score on its own line. Play begins when everyone has pressed
+  **Ready to Play** (or after a minute).
 - The top bar shows the score, the contract, and whether the bidders are
   still on track to make it.
 - **Last trick** replays the previous trick. The **☰ menu** has the score
@@ -37,8 +46,8 @@ computer, so any number of people from one to four can play.
 
 ### When someone drops
 
-- A guest who refreshes, closes the tab or loses signal is put back in
-  their seat automatically when they return. The computer gives them about
+- A guest who refreshes or loses signal is put back in their seat
+  automatically when they return. The computer gives them about
   fifteen seconds, then plays their cards so the hand keeps moving.
 - A seat belongs to the browser tab that took it. Anyone else who turns up
   with the room code once a game is under way — a latecomer, or a player
@@ -48,6 +57,8 @@ computer, so any number of people from one to four can play.
 - If the **host** refreshes or their browser restarts, the page offers
   **Resume game**: the table reopens under the same room code and the
   guests reconnect on their own. A saved game is kept for six hours.
+- If the host chooses **Leave table** the table closes for everyone, and
+  the guests are told so rather than left waiting.
 - When a game ends the host can start another with **Play Again**.
 
 ## Rules
@@ -102,8 +113,8 @@ Defaults shown; ⚙ marks what the host can change under **House Rules**.
   audio only, or with neither. A free public TURN relay (Open Relay) is
   used when two players cannot reach each other directly.
 - **Computer players** remember what has been played, work out who is out
-  of which suit, and choose bids, trump and passes by playing out sample
-  hands.
+  of which suit, choose bids and trump by playing out sample hands, and
+  choose passes by weighing sets of cards against sample partner hands.
 
 ### Hosting your own copy
 
@@ -128,6 +139,13 @@ window.PINOCHLE_PEER = {
 };
 ```
 
+The page only talks to the servers its Content-Security-Policy names, so a
+PeerJS server of your own must also be added to `connect-src` in the
+`<meta http-equiv="Content-Security-Policy">` tag at the top of `index.html`
+— both forms, e.g. `https://peer.example.com wss://peer.example.com`.
+Without that the browser blocks the connection and nobody can join. (A TURN
+relay needs no entry.)
+
 ## Development
 
 ```sh
@@ -141,7 +159,7 @@ npm test                         # everything below, in order
 |---|---|
 | `npm run lint` | The scripts share one global scope; this catches undefined and doubly-declared names across files |
 | `npm run test:sim` | Rules, meld and scoring against hand-built cases and an independent scorekeeper, then hundreds of full computer-played games under every rule set (`node tests/sim.test.mjs 2000` for more) |
-| `npm run test:e2e` | A practice game in a real browser: mouse, keyboard only, touch on a phone, every rule variant, resume after reload, small screens |
+| `npm run test:e2e` | A practice game in a real browser: mouse, keyboard only, touch on a phone, one non-default set of house rules played to game over, the trump picker, new cards and the meld laid out on the table, resume after reload, small screens |
 | `npm run test:multi` | A four-seat table in one browser over a stand-in network: lobby, a full hand with a check that no seat is ever sent another's cards, forged and malformed messages, strangers and latecomers, refreshes, the same seat in two tabs, silent drops, host resume, play again |
 | `npm run test:real` | The real PeerJS and WebRTC stack against a local PeerServer with a fake camera: video mesh, bitrate caps, reconnects |
 | `node tests/arena.mjs --b old-bots.js` | Plays the current computer players against another version on mirrored deals, to measure whether a change made them stronger |

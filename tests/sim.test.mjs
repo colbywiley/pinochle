@@ -112,6 +112,44 @@ function meldOf(cards, trump) { return calcMeld(cards, trump).score; }
   assertEq(meldOf(kq, 'S'), 8 + 6 + 4 + 2*3, 'kings+queens around with 4 marriages');
 }
 
+// The cards laid on the table to show the meld: each one really is in the
+// hand, together they are enough to score the whole meld, and none is idle.
+{
+  const show = (cards, trump) => calcMeld(cards, trump).cards.map(c => c.r + c.s).sort().join(' ');
+  assertEq(show([C('A','S'),C('10','S'),C('K','S'),C('Q','S'),C('J','S'),C('9','H')], 'S'), '10S AS JS KS QS', 'a run lays five cards');
+  assertEq(show([C('K','S'),C('Q','S'),C('J','D'),C('9','S')], 'S'), '9S JD KS QS', 'the queen of a marriage also makes the pinochle');
+  assertEq(show([C('K','S'),C('Q','S'),C('K','S',1),C('Q','S',1),C('K','H'),C('K','D'),C('K','C')], 'H'),
+    'KC KD KH KS KS QS QS', 'two marriages need both kings; kings around shares one');
+  assertEq(show([C('A','S'),C('10','S'),C('K','S'),C('Q','S'),C('J','S'),C('K','S',1),C('Q','S',1)], 'S'),
+    '10S AS JS KS KS QS QS', 'a run and a royal marriage use separate kings and queens');
+  assertEq(show([C('9','C'),C('9','C',1),C('A','H')], 'C'), '9C 9C', 'each dix is laid');
+  assertEq(show([C('A','H'),C('10','D')], 'C'), '', 'no meld lays nothing');
+
+  let seed = 20240607;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  let bad = 0;
+  for (let n = 0; n < 1500 && !bad; n++) {
+    const deck = makeDeck();
+    for (let i = deck.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [deck[i], deck[j]] = [deck[j], deck[i]]; }
+    const hand = deck.slice(0, 12 + (n % 3) * 4);
+    for (const trump of SUITS) {
+      const m = calcMeld(hand, trump);
+      const left = hand.map(c => c.r + c.s);
+      for (const c of m.cards) {
+        const at = left.indexOf(c.r + c.s);
+        if (at < 0) { bad++; break; }
+        left.splice(at, 1);
+      }
+      if (calcMeld(m.cards, trump).score !== m.score) bad++;
+      for (let i = 0; i < m.cards.length; i++) {
+        if (calcMeld(m.cards.filter((_, k) => k !== i), trump).score >= m.score) bad++;
+      }
+      if (!m.score !== !m.cards.length) bad++;
+    }
+  }
+  assertEq(bad, 0, 'laid-down meld cards are in the hand, sufficient for the meld, and none is idle (1500 random hands × 4 trumps)');
+}
+
 // ══════════════════════════════════════════════════════════════
 // 3. TRICK LOGIC — beats / legalPlays (must head)
 // ══════════════════════════════════════════════════════════════

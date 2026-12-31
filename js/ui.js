@@ -25,7 +25,12 @@ let viewQueue = [];           // views waiting to be shown
 let applying  = false;
 let lastLogSeq = 0;
 let logHistory = [];          // every log line this screen has seen
-let meldShownFor = '';        // deal for which the meld summary was shown
+let meldBoardKey = '';        // the deal whose meld is laid out on the table
+let meldTimers = [];          // the sounds of a meld being laid down
+let applyInstant = false;     // the view being shown arrived without animation
+let raisedFor = '';           // the cards I was last handed…
+let raiseUntil = 0;           // …and until when they stand proud of my hand
+let raiseTimer = null;
 let selectedKeys = [];        // selected card keys (pass / return phases)
 let bidDialogKey = '';        // what the bid dialog was last built for
 let turnKey = '';             // the turn we last chimed for
@@ -114,11 +119,15 @@ async function doApplyState(view, instant) {
   const newGame = !prev || prev.gameId !== V.gameId;
   const newDeal = newGame || prev.dealNum !== V.dealNum;
   if (newGame) resetGameUi();
+  applyInstant = !!instant;
 
   renderTopBar();
   renderSeats();
   renderTracker();
   renderLog(!prev);
+  // the bar may be taller or shorter for what it now says: measure before placing anything
+  const layoutWas = LAYOUT.version;
+  computeLayout();
 
   if (newDeal) {
     selectedKeys = [];
@@ -132,6 +141,7 @@ async function doApplyState(view, instant) {
   } else {
     await animateChange(prev);
     refreshAllHands();
+    if (LAYOUT.version !== layoutWas) relayoutTable();
   }
 
   checkModals();
@@ -140,11 +150,12 @@ async function doApplyState(view, instant) {
 }
 
 function resetGameUi() {
-  meldShownFor = '';
+  meldBoardKey = '';
+  raisedFor = ''; raiseUntil = 0;
   bidDialogKey = '';
   turnKey = '';
   selectedKeys = [];
-  for (const id of ['meld-modal', 'round-modal', 'review-modal', 'gameover-modal', 'scores-modal', 'info-modal', 'menu-modal']) {
+  for (const id of ['round-modal', 'review-modal', 'gameover-modal', 'scores-modal', 'info-modal', 'menu-modal']) {
     $(id)?.classList.remove('visible');
   }
   closeTablePanels();
@@ -232,6 +243,7 @@ function relayoutTable() {
 
 function refreshAllHands(instant) {
   if (!V) return;
+  noteNewCards();
   rebuildMyHandFan(instant);
   for (const disp of ['west', 'north', 'east']) {
     rebuildOppStubs(disp, handCount(V, displayToAbs(disp)), instant);
@@ -253,6 +265,28 @@ function receivedCardKeys() {
   return fresh ? ids.filter(id => typeof id === 'string') : [];
 }
 
+/** Cards that have just come my way stand proud of the hand for a few
+ *  seconds, so nobody has to hunt for what their partner sent. */
+const RAISE_MS = 4500;
+function noteNewCards() {
+  const ids = receivedCardKeys();
+  const key = ids.length ? `${V.gameId}:${V.dealNum}:${ids.join(',')}` : '';
+  if (key === raisedFor) return;
+  raisedFor = key;
+  clearTimeout(raiseTimer);
+  raiseUntil = key ? Date.now() + RAISE_MS : 0;
+  if (key) raiseTimer = setTimeout(settleNewCards, RAISE_MS);
+}
+function settleNewCards() {
+  clearTimeout(raiseTimer);
+  if (!raiseUntil) return;
+  raiseUntil = 0;
+  if (V) rebuildMyHandFan();
+}
+function raisedCardKeys() {
+  return raiseUntil && Date.now() < raiseUntil && V.phase !== 'playing' ? receivedCardKeys() : [];
+}
+
 function rebuildMyHandFan(instant) {
   const hand = [...handArr(V, myPos)];
   sortHand(hand, V.trump);
@@ -270,16 +304,28 @@ function rebuildMyHandFan(instant) {
     selKeys: selecting ? selectedKeys : [],
     legalKeys,
     receivedKeys: receivedCardKeys(),
+    raisedKeys: raisedCardKeys(),
     clickable: selecting || myTurn,
     mode: selecting ? 'select' : myTurn ? 'play' : 'idle',
     instant,
     onCardClick: card => {
       if (selecting) { toggleSelect(card); return; }
       if (isMyTurn() && legalPlays(V, myPos).some(c => cardKey(c) === cardKey(card))) {
-        sendToHost({ action: 'play_card', card });
+        sendMove({ action: 'play_card', card });
       }
     }
   });
+}
+
+/** Send a move that can only be made once per turn. A guest's second click
+ *  lands before the host's answer does; it must not come back as an error. */
+let movedOn = null;
+function sendMove(msg) {
+  if (!isHost) {
+    if (movedOn === V) return;
+    movedOn = V;
+  }
+  sendToHost(msg);
 }
 
 function isMyTurn() {
@@ -311,7 +357,8 @@ function renderTopBar() {
 
   const td = $('trump-display');
   if (SUITS.includes(V.trump)) {
-    td.textContent = `${SUIT_SYM[V.trump]} trump`;
+    td.textContent = SUIT_SYM[V.trump];
+    td.appendChild(el('span', 'trump-word', ' trump'));
     td.setAttribute('aria-label', `${SUIT_NAME[V.trump]} is trump`);
     td.className = 'suit-' + V.trump;
     td.style.display = '';
@@ -322,8 +369,14 @@ function renderTopBar() {
 
 /** Bidder, contract and how the hand is going */
 function renderTracker() {
-  const t = $('tracker');
-  t.textContent = '';
+  // built aside and swapped in only when it reads differently, so a screen
+  // reader is not handed the same status again with every card played
+  const live = $('tracker');
+  const t = el('div');
+  fillTracker(t);
+  if (t.innerHTML !== live.innerHTML) live.replaceChildren(...t.childNodes);
+}
+function fillTracker(t) {
   const add = (text, cls) => t.appendChild(el('span', cls || 'tk', text));
   const bidder = V.highBidder;
 
@@ -406,6 +459,7 @@ function renderSeats() {
 function renderActionArea() {
   renderActionPanel();
   renderPassPanels();
+  renderMeldBoard();
   renderHint();
 }
 
@@ -413,6 +467,8 @@ function closeTablePanels() {
   for (const id of ['pass-panel', 'return-panel', 'last-trick-panel']) $(id).style.display = 'none';
   const ap = $('action-panel');
   ap.classList.remove('visible'); ap.textContent = ''; bidDialogKey = '';
+  eyeSuit(null);
+  hideMeldBoard();
   $('hint-pill').classList.remove('visible');
 }
 
@@ -425,6 +481,7 @@ function renderActionPanel() {
     panel.classList.remove('visible');
     panel.textContent = '';
     bidDialogKey = '';
+    eyeSuit(null);
     return;
   }
   const key = `${V.gameId}|${V.dealNum}|${V.phase}|${V.highBid}|${JSON.stringify(V.bids)}`;
@@ -484,7 +541,7 @@ function buildBidDialog(panel) {
       err.textContent = `That is ${a - minBid} more than you need to bid. Press again to confirm.`;
       return;
     }
-    sendToHost({ action: 'bid', amount: a });
+    sendMove({ action: 'bid', amount: a });
   };
   minus.onclick = () => step(-1);
   plus.onclick  = () => step(1);
@@ -496,7 +553,7 @@ function buildBidDialog(panel) {
   if (isStuck) for (const c of [minus, inp, plus, plus5]) c.style.display = 'none';   // only the minimum is legal
   if (!isStuck) {
     const passBtn = mkBtn('Pass', 'btn btn-outline'); passBtn.id = 'pass-btn';
-    passBtn.onclick = () => sendToHost({ action: 'bid', amount: 0 });
+    passBtn.onclick = () => sendMove({ action: 'bid', amount: 0 });
     row.appendChild(passBtn);
   }
   panel.appendChild(row);
@@ -524,15 +581,27 @@ function buildTrumpPicker(panel) {
     txt.appendChild(el('span', 'trump-info', `${m.count} card${m.count === 1 ? '' : 's'} · meld ${m.meld}`));
     b.appendChild(txt);
     b.onclick = () => selectTrump(m.suit);
+    // looking at a suit lifts those cards out of the hand
+    b.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') eyeSuit(m.suit); });
+    b.addEventListener('pointerleave', () => eyeSuit(null));
+    b.addEventListener('focus', () => { if (b.matches(':focus-visible')) eyeSuit(m.suit); });
+    b.addEventListener('blur', () => eyeSuit(null));
     row.appendChild(b);
   }
   panel.appendChild(row);
   setTimeout(() => { if (row.isConnected && !document.querySelector('.modal.visible')) row.querySelector('button')?.focus({ preventScroll: true }); }, 60);
 }
 
+/** Lift one suit out of my hand while I weigh it up as trump (null: none) */
+function eyeSuit(suit) {
+  const t = $('table');
+  if (!t) return;
+  if (suit && SUITS.includes(suit)) t.dataset.eye = suit; else delete t.dataset.eye;
+}
+
 function selectTrump(suit) {
   if (!SUITS.includes(suit)) return;
-  sendToHost({ action: 'name_trump', suit });
+  sendMove({ action: 'name_trump', suit });
 }
 
 /** What the rules ask of me on this trick, in plain words */
@@ -577,11 +646,7 @@ function renderHint() {
   } else if (V.phase === 'returning') {
     if (bidder !== myPos) text = `${seatName(bidder)} is sending ${n} cards back…`;
   } else if (V.phase === 'meld') {
-    if (V.meldReady?.[myPos] || !$('meld-modal').classList.contains('visible')) {
-      const waiting = POSITIONS.filter(p => p !== myPos && !V.players?.[p]?.bot && !V.meldReady?.[p]).map(seatName);
-      if (V.meldReady?.[myPos]) text = waiting.length ? `Waiting for ${waiting.join(' and ')} to look at the meld…` : 'Starting play…';
-      else { text = 'Meld is on the table.'; action = ['Show meld', 'showMeld']; }
-    }
+    // the meld lying on the table says it all
   } else if (V.phase === 'playing' || (V.phase === 'round_over' && (V.currentTrick?.length ?? 0) >= 4)) {
     const trick = V.currentTrick || [];
     if (trick.length >= 4) {
@@ -619,7 +684,7 @@ function renderPassPanels() {
   const title  = showPass
     ? `Your partner ${seatName(V.highBidder)} won the bid — pass ${n} cards that will help most`
     : noPeek ? `${seatName(partnerOf(V.highBidder))} passed you ${n} cards, face down — choose ${n} to send back before you see them`
-             : `${seatName(partnerOf(V.highBidder))} passed you ${n} cards (outlined in gold) — send any ${n} back`;
+             : `${seatName(partnerOf(V.highBidder))} passed you ${n} cards (marked NEW) — send any ${n} back`;
   $(prefix + '-title').textContent = title;
 
   const disp = $(prefix + '-selected-display');
@@ -643,6 +708,7 @@ function toggleSelect(card) {
   if (idx >= 0) selectedKeys.splice(idx, 1);
   else if (selectedKeys.length < n) selectedKeys.push(key);
   else { showToast(`You can only choose ${n} — tap a chosen card to put it back.`); return; }
+  raiseUntil = 0;                       // choosing has begun: the new cards settle
   rebuildMyHandFan();
   renderPassPanels();
 }
@@ -691,12 +757,6 @@ function closeModal(id) {
 }
 
 function checkModals() {
-  // meld: shown once per deal, to everyone, until they say they're ready
-  const dealKey = `${V.gameId}:${V.dealNum}`;
-  if (V.phase === 'meld' && !amBenched()) {
-    if (meldShownFor !== dealKey) { meldShownFor = dealKey; showMeldModal(); }
-  } else closeModal('meld-modal');
-
   const settled = V.phase === 'round_over' && (V.currentTrick?.length ?? 0) === 0;
   const reviewing = ['review-modal', 'scores-modal'].some(id => $(id).classList.contains('visible'));
 
@@ -727,22 +787,75 @@ function meldGrid() {
   return grid;
 }
 
-function showMeldModal() {
-  const content = $('meld-modal-content');
-  content.textContent = '';
-  const bidder = V.highBidder;
-  $('meld-title').textContent = `Meld — ${SUIT_SYM[V.trump] || ''} ${SUIT_NAME[V.trump] || ''} is trump`;
-  content.appendChild(meldGrid());
+// ── MELD, LAID OUT ON THE TABLE ───────────────────────────────
+// Before the first trick everyone lays their meld face up and it is counted
+// aloud: the bid winner first, then round the table. Each player's cards are
+// spread in front of their name with every score on a line of its own.
 
-  // what came my way in the exchange
-  const got = receivedCardKeys().map(cardFromId).filter(Boolean);
-  if (got.length) {
-    const row = el('div', 'exchange-note');
-    row.appendChild(el('span', null, myPos === bidder ? `${seatName(partnerOf(bidder))} passed you ` : `${seatName(bidder)} sent you `));
-    for (const c of got) row.appendChild(miniCard(c));
-    content.appendChild(row);
+/** The order meld is laid down: the bid winner, then clockwise */
+function meldOrder() {
+  const out = [POSITIONS.includes(V.highBidder) ? V.highBidder : (myPos || 'south')];
+  while (out.length < 4) out.push(leftOf(out[out.length - 1]));
+  return out;
+}
+
+/** A small face-up card lying on the table */
+function meldCard(card) {
+  const slot = el('span', 'mslot');
+  const c = el('span', 'mcard suit-' + card.s + (card.s === V.trump ? ' trump' : ''));
+  c.setAttribute('role', 'img');
+  c.setAttribute('aria-label', cardLabel(card) + (card.s === V.trump ? ', trump' : ''));
+  c.dataset.sym = SUIT_SYM[card.s];
+  c.appendChild(el('span', 'mc-rank', card.r));
+  c.appendChild(el('span', 'mc-suit', SUIT_SYM[card.s]));
+  slot.appendChild(c);
+  return slot;
+}
+
+/** One player's meld. `at` is when (ms) it starts to appear, `step` the beat
+ *  of the recital (0: everything is simply there). Returns the box and when
+ *  it has finished appearing. */
+function meldSpread(pos, at, step) {
+  const brk   = (Array.isArray(V.meldBreak?.[pos]) ? V.meldBreak[pos] : []).slice(0, 14);
+  const cards = (Array.isArray(V.meldCards?.[pos]) ? V.meldCards[pos] : []).filter(isCardShape).slice(0, 24);
+  const total = num(V.meld?.[pos]);
+  const later = (node, ms) => { if (step) node.style.animationDelay = Math.round(ms) + 'ms'; return node; };
+  let t = at;
+
+  const box = el('div', 'spread' + (teamOf(pos) === myTeam() ? ' ours' : '') + (pos === V.highBidder ? ' bidder' : '') +
+                        (cards.length ? '' : ' empty'));
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-label', `${who(pos)}: ${total} meld`);
+  const head = el('div', 'spread-head');
+  head.appendChild(el('span', 'spread-name', who(pos) + (pos === V.highBidder ? ' · bidder' : '')));
+  const sum = el('span', 'spread-total', total);
+  head.appendChild(sum);
+  box.appendChild(later(head, t));
+  t += step * 0.5;
+
+  const row = el('div', 'spread-cards');
+  if (!cards.length) row.appendChild(later(el('span', 'spread-none', 'No meld'), t));
+  cards.forEach((c, i) => row.appendChild(later(meldCard(c), t + i * step * 0.1)));
+  box.appendChild(row);
+  t += step * (0.5 + cards.length * 0.1);
+
+  const lines = el('ol', 'spread-lines');
+  for (const r of brk) {
+    const li = el('li');
+    li.appendChild(el('span', 'sl-name', String(r?.[0] ?? '').slice(0, 40)));
+    li.appendChild(el('span', 'sl-pts', num(r?.[1])));
+    lines.appendChild(later(li, t));
+    t += step * 0.55;
   }
+  box.appendChild(lines);
+  later(sum, t);                         // the total lands once everything is counted
+  return { box, end: t + step * 0.9 };
+}
 
+/** What the meld means for the bid */
+function meldNote() {
+  const bidder = V.highBidder;
+  if (!bidder) return '';
   const bidTeam  = teamOf(bidder);
   const teamMeld = POSITIONS.filter(p => teamOf(p) === bidTeam).reduce((s, p) => s + num(V.meld?.[p]), 0);
   const inPlay   = 24 + (num(V.rules?.lastTrickBonus) || 1);
@@ -757,16 +870,63 @@ function showMeldModal() {
   } else {
     note += `${ours ? 'You need' : 'They need'} ${need} of the ${inPlay} points in play.`;
   }
-  $('meld-modal-note').textContent = note;
-  openModal('meld-modal');
+  return note;
 }
 
-function closeMeldModal() {
-  closeModal('meld-modal');
-  if (V?.phase === 'meld') sendToHost({ action: 'meld_ready' });
-  renderHint();
+function hideMeldBoard() {
+  for (const t of meldTimers) clearTimeout(t);
+  meldTimers = [];
+  $('meld-board')?.classList.remove('visible');
 }
-function showMeld() { if (V?.phase === 'meld') showMeldModal(); else openScores(); }
+
+function renderMeldBoard() {
+  const board = $('meld-board');
+  if (V.phase !== 'meld') { if (board.classList.contains('visible')) hideMeldBoard(); return; }
+
+  const key = `${V.gameId}:${V.dealNum}`;
+  if (key !== meldBoardKey || !board.classList.contains('visible')) {
+    const replay = key === meldBoardKey;           // (a redraw of what was already laid out)
+    meldBoardKey = key;
+    hideMeldBoard();
+    const step = applyInstant || replay ? 0 : Math.round(480 * animScale());
+    $('meld-title').textContent = 'Meld';
+    $('meld-title').appendChild(el('span', 'mt-trump', ` · ${SUIT_SYM[V.trump] || ''} ${SUIT_NAME[V.trump] || ''} trump`));
+    const wrap = $('meld-spreads');
+    wrap.textContent = '';
+    board.classList.toggle('reveal', step > 0);
+    let t = step * 0.6;
+    for (const pos of meldOrder()) {
+      const s = meldSpread(pos, t, step);
+      wrap.appendChild(s.box);
+      if (step) meldTimers.push(setTimeout(() => playSound('card'), t));
+      t = s.end;
+    }
+    const note = $('meld-note');
+    note.textContent = meldNote();
+    note.style.animationDelay = step ? Math.round(t) + 'ms' : '';
+    board.scrollTop = 0;
+    board.classList.add('visible');
+    setTimeout(() => {
+      const btn = $('meld-ready-btn');
+      if (btn.offsetParent && !document.querySelector('.modal.visible')) btn.focus({ preventScroll: true });
+    }, 60);
+  }
+
+  // who the table is waiting for
+  const ready   = !!V.meldReady?.[myPos];
+  const waiting = POSITIONS.filter(p => p !== myPos && !V.players?.[p]?.bot && !V.meldReady?.[p]).map(seatName);
+  $('meld-ready-btn').style.display = ready || amBenched() ? 'none' : '';
+  $('meld-wait').textContent = amBenched() ? '' : !ready ? ''
+    : waiting.length ? `Waiting for ${waiting.join(' and ')}…` : 'Starting play…';
+}
+
+/** I have seen the meld: play can begin as soon as everyone has */
+function meldReady() {
+  if (V?.phase !== 'meld' || amBenched() || V.meldReady?.[myPos]) return;
+  $('meld-ready-btn').style.display = 'none';
+  if (!$('meld-wait').textContent) $('meld-wait').textContent = 'Ready…';
+  sendToHost({ action: 'meld_ready' });
+}
 
 /** The lines of a hand's result */
 function roundRows(r) {
@@ -1083,8 +1243,7 @@ const ACTIONS = {
   toggleCam: () => toggleCam(),
   confirmPass: () => confirmPass(),
   confirmReturn: () => confirmReturn(),
-  closeMeldModal: () => closeMeldModal(),
-  showMeld: () => showMeld(),
+  meldReady: () => meldReady(),
   nextRound: () => nextRound(),
   playAgain: () => playAgain(),
   showDealReview: () => showDealReview(),
@@ -1100,6 +1259,7 @@ const ACTIONS = {
   benchSeat: arg => benchSeat(arg),
   unbench: () => unbench(),
   answerKnock: arg => answerKnock(arg),
+  toggleKnocks: () => toggleKnocks(),
 };
 
 document.addEventListener('click', e => {
@@ -1114,10 +1274,11 @@ document.addEventListener('click', e => {
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
-    if ($('last-trick-panel').style.display !== 'none') { $('last-trick-panel').style.display = 'none'; return; }
+    // whatever is on top goes first: a dialog, then the last-trick panel under it
     const open = [...document.querySelectorAll('.modal.visible[data-dismiss]')].pop();
     if (open) { ACTIONS[open.dataset.dismiss]?.(); return; }
-    if ($('review-modal').classList.contains('visible')) closeReviewModal();
+    if ($('review-modal').classList.contains('visible')) { closeReviewModal(); return; }
+    if ($('last-trick-panel').style.display !== 'none') $('last-trick-panel').style.display = 'none';
     return;
   }
   // keep Tab inside an open dialog
@@ -1126,14 +1287,17 @@ document.addEventListener('keydown', e => {
     if (!modal) return;
     // (the host's "let them in?" bar sits above every dialog and stays reachable)
     const bar = $('knock-bar');
-    const items = [...bar.querySelectorAll('button'),
-                   ...modal.querySelectorAll('button, [href], input, select, [tabindex]:not([tabindex="-1"])')]
-      .filter(x => !x.disabled && x.offsetParent !== null);
+    // The two are far apart in the page, so the browser's own Tab order would
+    // wander through everything between them: step through the list by hand.
+    const usable = x => !x.disabled && (x.offsetParent !== null || getComputedStyle(x).position === 'fixed');
+    const items = [...modal.querySelectorAll('button, [href], input, select, [tabindex]:not([tabindex="-1"])'),
+                   ...bar.querySelectorAll('button')].filter(usable);
     if (!items.length) return;
-    const first = items[0], last = items[items.length - 1];
-    if (!modal.contains(document.activeElement) && !bar.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
-    else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    e.preventDefault();
+    const i = items.indexOf(document.activeElement);
+    const next = i < 0 ? (e.shiftKey ? items.length - 1 : 0)
+                       : (i + (e.shiftKey ? -1 : 1) + items.length) % items.length;
+    items[next].focus();
     return;
   }
   // table shortcuts (not while typing, not under a dialog)

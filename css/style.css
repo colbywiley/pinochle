@@ -259,7 +259,8 @@ input[type=text]:focus { border-color: var(--brass); background: rgba(244,238,22
 #room-code-display:hover { color: #fff; border-color: var(--brass); }
 .copy-hint { font-size: 0.74rem; color: var(--cream-dim); text-align: center; }
 
-.lobby-player-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 0.35rem 0; }
+.lobby-player-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; margin: 0.35rem 0; }
+#lobby-players-list { grid-template-columns: minmax(0, 1fr); }     /* the host's rows carry buttons: one seat to a line */
 .lobby-player-slot {
   font-size: 0.82rem; padding: 6px 8px;
   background: rgba(244,238,221,0.05);
@@ -335,7 +336,7 @@ input[type=text]:focus { border-color: var(--brass); background: rgba(244,238,22
   gap: 0.75rem 1.2rem; padding: 0.9rem 1.15rem 1.15rem;
   border-top: 1px solid var(--line-soft);
 }
-.hr-field { display: flex; flex-direction: column; gap: 5px; text-transform: none; letter-spacing: 0; }
+.hr-field { display: flex; flex-direction: column; gap: 5px; text-transform: none; letter-spacing: 0; min-width: 0; }
 .hr-field span {
   font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
   letter-spacing: 0.12em; color: var(--brass-md);
@@ -369,7 +370,7 @@ input[type=text]:focus { border-color: var(--brass); background: rgba(244,238,22
 
 /* an invite link leads with the join form */
 #lobby.invited #panel-join { order: -1; }
-#lobby.invited #panel-create { opacity: 0.7; }
+#lobby.invited #panel-create { order: 1; opacity: 0.7; }      /* (the "or" stays between the two) */
 
 /* ════════════════ GAME ════════════════ */
 #game { display: none; position: fixed; inset: 0; }
@@ -489,12 +490,12 @@ input[type=text]:focus { border-color: var(--brass); background: rgba(244,238,22
 #table.compact .seat[data-pos="south"] .seat-video-wrap { display: none; }
 
 .seat-plate {
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 2px 6px;   /* chips drop to a second line before the name is squeezed */
   max-width: clamp(96px, calc(var(--cw) * 2.4), 220px);
   padding: 4px 10px;
   background: rgba(4,12,8,0.82);
   border: 1.5px solid var(--line);
-  border-radius: 999px;
+  border-radius: 15px;
   font-size: clamp(0.72rem, calc(var(--cw) * 0.17), 0.86rem); font-weight: 600;
   color: var(--cream);
   position: relative;
@@ -563,6 +564,17 @@ input[type=text]:focus { border-color: var(--brass); background: rgba(244,238,22
 .anim-card.my-card:focus-visible .anim-card-inner,
 .anim-card.my-card.armed-anim .anim-card-inner { transform: translateY(-16%); }
 .anim-card.my-card.selected-anim .anim-card-inner { transform: translateY(-22%); }
+/* weighing up a suit as trump: those cards step forward */
+#table[data-eye="S"] .anim-card.my-card.suit-S .anim-card-inner,
+#table[data-eye="H"] .anim-card.my-card.suit-H .anim-card-inner,
+#table[data-eye="C"] .anim-card.my-card.suit-C .anim-card-inner,
+#table[data-eye="D"] .anim-card.my-card.suit-D .anim-card-inner { transform: translateY(-14%); }
+/* cards just handed to me stand proud of the hand for a few seconds */
+.anim-card.my-card.raised-anim .anim-card-inner {
+  transform: translateY(-34%);
+  transition: transform 0.34s cubic-bezier(0.34,1.4,0.64,1);
+}
+#table.portrait .anim-card.my-card.raised-anim .anim-card-inner { transform: translateY(-24%); }   /* (my name plate sits just above) */
 
 .anim-card-face, .anim-card-back-flat {
   position: absolute; inset: 0;
@@ -590,18 +602,33 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
 .anim-card.flipped .anim-card-back  { visibility: visible; }
 .anim-card.flipped .anim-card-front { visibility: hidden; }
 
-/* states of a card in my hand. The green edge marks what may be played on
-   your turn; while choosing cards to pass every card qualifies, so it is left off. */
-.anim-card.legal-anim:not(.pick-anim) .anim-card-front { box-shadow: 0 0 0 2px rgba(116,230,157,0.85), 0 2px 5px rgba(0,0,0,0.45), 0 7px 14px rgba(0,0,0,0.22); }
-.anim-card.disabled-anim .anim-card-front::after {      /* dim, but never see-through */
-  content: ''; position: absolute; inset: 0; border-radius: inherit;
-  background: rgba(8,20,14,0.42);
+/* states of a card in my hand. Trump is always a shade warmer than the
+   other suits (in the hand only: a played card is just a card). */
+.anim-card.my-card.trump-suit .anim-card-front {
+  background: linear-gradient(168deg, #fffbe6 0%, #f8e3a0 100%);
+  border-color: #c9a045;
+  border-bottom: calc(var(--cw) * 0.045) solid var(--brass);
 }
+/* The green edge marks what may be played on your turn; while choosing cards
+   to pass every card qualifies, so it is left off. */
+.anim-card.legal-anim:not(.pick-anim) .anim-card-front { box-shadow: 0 0 0 2px rgba(116,230,157,0.85), 0 2px 5px rgba(0,0,0,0.45), 0 7px 14px rgba(0,0,0,0.22); }
+/* What can't be played now is shaded and sits a little lower. The card stays
+   solid: nothing is laid over it and nothing shows through it. */
+.anim-card.disabled-anim .anim-card-front { filter: brightness(0.7) saturate(0.75); }
+.anim-card.my-card.disabled-anim .anim-card-inner { transform: translateY(4%); }
 .anim-card.selected-anim .anim-card-front,
 .anim-card.armed-anim .anim-card-front { box-shadow: 0 0 0 3px var(--brass-lt), 0 10px 20px rgba(0,0,0,0.5); }
 .anim-card.my-card:focus-visible .anim-card-front { box-shadow: 0 0 0 3px #fff, 0 0 0 6px var(--brass), 0 10px 20px rgba(0,0,0,0.5); }
-.anim-card.received-anim .anim-card-front { border: 2px solid var(--brass); background: linear-gradient(168deg, #fff8e1 0%, #fdefc4 100%); }
-.anim-card.trump-suit .anim-card-front { border-bottom: calc(var(--cw) * 0.045) solid var(--brass); }
+/* a card I was just passed carries a tab until the first trick */
+.anim-card.received-anim .anim-card-front { border: 2px solid var(--brass); }
+.anim-card.received-anim .anim-card-front::before {
+  content: 'NEW';
+  position: absolute; left: -2px; bottom: calc(100% - 1px);
+  padding: 0.16em 0.5em 0.1em;
+  border-radius: 0.5em 0.5em 0 0;
+  background: var(--brass); color: #1a1203;
+  font-size: max(0.56em, 8px); font-weight: 800; letter-spacing: 0.08em; line-height: 1.15;
+}
 .anim-card.trick-card-anim.winning .anim-card-front { box-shadow: 0 0 0 3px var(--brass-lt), 0 6px 16px rgba(0,0,0,0.5); }
 .anim-card.trick-win-flash .anim-card-inner { animation: trickWin 0.45s ease-out; }
 @keyframes trickWin { 0% { transform: scale(1); } 45% { transform: scale(1.1); } 100% { transform: scale(1); } }
@@ -682,7 +709,7 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
 }
 #bid-input::-webkit-outer-spin-button, #bid-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 
-.trump-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; }
+.trump-opts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; width: 100%; }
 .trump-btn {
   display: flex; align-items: center; gap: 10px;
   font: inherit; text-align: left;
@@ -696,7 +723,123 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
 .trump-sym { font-size: 1.7rem; line-height: 1; }
 .trump-txt { display: flex; flex-direction: column; min-width: 0; }
 .trump-name { font-weight: 700; font-size: 0.98rem; }
-.trump-info { font-size: 0.78rem; color: var(--cream-dim); white-space: nowrap; }
+.trump-info { font-size: 0.78rem; color: var(--cream-dim); }
+
+/* ── MELD, LAID OUT ON THE TABLE ──
+   Everything between the top bar and your own hand; your cards stay in view. */
+#meld-board {
+  --mcw: clamp(24px, calc(var(--cw) * 0.4), 40px);
+  position: absolute; left: var(--mid-x);
+  top: calc((var(--north-y) + var(--felt-bottom)) / 2);
+  transform: translate(-50%, -50%);
+  /* as wide as it can be without lying over the players to either side */
+  width: min(calc(100% - 16px), 840px,
+             max(560px, calc(100% - 2 * var(--side-x) - 2 * clamp(96px, calc(var(--cw) * 2.4), 220px) - 24px)));
+  max-height: calc(var(--felt-bottom) - var(--north-y) - 2px);
+  overflow-y: auto; overscroll-behavior: contain;
+  display: none; flex-direction: column; gap: 8px;
+  padding: 10px 14px 12px;
+  background: radial-gradient(ellipse at 50% 30%, #1a5a41 0%, #124232 60%, #0e3527 100%);
+  border: 1px solid var(--brass-dk);
+  border-radius: var(--r-lg);
+  box-shadow: 0 14px 44px rgba(0,0,0,0.6), inset 0 0 0 4px rgba(4,12,8,0.35);
+  z-index: 56;
+}
+#meld-board.visible { display: flex; }
+.mb-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap; }
+#meld-title { font-family: var(--font-display); font-size: 1.12rem; font-weight: 600; color: var(--brass-lt); line-height: 1.2; }
+.mb-ready { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+#meld-wait { font-size: 0.86rem; color: var(--cream-dim); }
+#meld-spreads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.spread {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "cards" "lines";
+  align-content: start; gap: 6px 12px;
+  padding: 8px 10px;
+  background: #0d3024;
+  border: 1px solid rgba(244,238,221,0.14); border-radius: var(--r-md);
+  text-align: left;
+}
+.spread.ours { border-color: var(--brass-dk); }
+.spread-head { grid-area: head; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
+.spread-name {
+  font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--brass-md);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.spread.bidder .spread-name { color: var(--brass-lt); }
+.spread-total { font-family: var(--font-display); font-weight: 700; font-size: 1.5rem; line-height: 1; color: var(--brass-lt); font-variant-numeric: tabular-nums; }
+.spread-cards { grid-area: cards; display: flex; align-items: center; min-width: 0; min-height: calc(var(--mcw) * 1.4); }
+.spread-none { font-size: 0.86rem; font-style: italic; color: var(--cream-dim); }
+/* cards overlap only as far as the space makes them */
+.mslot { flex: 0 1 calc(var(--mcw) + 3px); min-width: calc(var(--mcw) * 0.56); }
+.mslot:last-child { flex-shrink: 0; }
+.mcard {
+  position: relative; display: block;
+  width: var(--mcw); height: calc(var(--mcw) * 1.4);
+  background: var(--card-bg); color: var(--card-ink);
+  border: 1px solid #d5cdb6; border-radius: calc(var(--mcw) * 0.13);
+  box-shadow: 0 1px 2px rgba(0,0,0,0.5), 0 3px 6px rgba(0,0,0,0.25);
+  font-weight: 700; line-height: 1;
+}
+/* the index sits in the corner that stays in view when cards overlap */
+.mc-rank, .mc-suit { position: absolute; left: 0; width: calc(var(--mcw) * 0.56); text-align: center; }
+.mc-rank { top: 9%; font-size: calc(var(--mcw) * 0.4); letter-spacing: -0.05em; }
+.mc-suit { top: 40%; font-size: calc(var(--mcw) * 0.36); }
+.mcard::after {
+  content: attr(data-sym);
+  position: absolute; right: 7%; bottom: 5%;
+  font-size: calc(var(--mcw) * 0.6); font-weight: 400;
+}
+.mcard.suit-H, .mcard.suit-D { color: var(--card-red); }
+body.four-color .mcard.suit-D { color: var(--card-blue); }
+body.four-color .mcard.suit-C { color: var(--card-green); }
+.mcard.trump { background: linear-gradient(168deg, #fffbe6 0%, #f8e3a0 100%); border-color: #c9a045; }
+.spread-lines { grid-area: lines; list-style: none; display: flex; flex-direction: column; gap: 1px; font-size: 0.84rem; color: var(--cream); line-height: 1.4; }
+.spread-lines li { display: flex; justify-content: space-between; gap: 12px; }
+.sl-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sl-pts { font-weight: 700; color: var(--brass-lt); font-variant-numeric: tabular-nums; }
+#meld-note { font-size: 0.86rem; color: var(--cream-dim); text-align: center; line-height: 1.35; }
+/* the recital: each player's cards go down, then each score, then the total */
+#meld-board.reveal .spread-head, #meld-board.reveal .mslot, #meld-board.reveal .spread-none,
+#meld-board.reveal .spread-lines li, #meld-board.reveal .spread-total, #meld-board.reveal #meld-note {
+  animation: layDown 0.26s cubic-bezier(0.2, 0.9, 0.3, 1.25) both;
+}
+@keyframes layDown {
+  from { visibility: hidden; transform: translateY(-9px) scale(0.92); }
+  to   { visibility: visible; transform: none; }
+}
+/* a phone held upright: one player to a row, scores beside the cards */
+@media (max-width: 620px) {
+  #meld-board { padding: 7px 9px 8px; gap: 5px; }
+  #meld-spreads { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .spread { grid-template-columns: minmax(0, 1fr) minmax(118px, auto); grid-template-areas: "head head" "cards lines"; padding: 4px 9px 5px; gap: 1px 10px; }
+  .spread-lines { font-size: 0.78rem; line-height: 1.25; align-self: center; }
+  .spread-total { font-size: 1.25rem; }
+  #meld-title { font-size: 1rem; }
+  #meld-board .btn { min-height: 40px; padding: 6px 14px; font-size: 0.94rem; }
+  #meld-note { font-size: 0.8rem; }
+  /* nothing to show: one line is enough — name, "No meld", 0 */
+  .spread.empty { display: flex; align-items: baseline; gap: 10px; }
+  .spread.empty .spread-head { display: contents; }
+  .spread.empty .spread-name { order: 1; }
+  .spread.empty .spread-cards { order: 2; flex: 1; min-height: 0; }
+  .spread.empty .spread-total { order: 3; }
+  .spread.empty .spread-lines { display: none; }
+}
+@media (max-width: 370px) {
+  .mt-trump { display: none; }                 /* (the top bar shows the trump suit) */
+  #meld-note { font-size: 0.74rem; }
+}
+/* a phone on its side: four across */
+@media (max-height: 520px) and (min-width: 621px) {
+  #meld-board { width: calc(100% - 12px); max-width: 980px; padding: 6px 10px 8px; gap: 5px; }
+  #meld-board .btn { min-height: 34px; padding-top: 4px; padding-bottom: 4px; }
+  #meld-spreads { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  .spread { padding: 5px 8px; gap: 3px; }
+  .spread-lines { font-size: 0.74rem; line-height: 1.25; }
+  .spread-total { font-size: 1.15rem; }
+  #meld-title { font-size: 0.98rem; }
+  #meld-note { font-size: 0.76rem; }
+}
 
 /* ── HINT: one line, just above your hand ── */
 #hint-pill {
@@ -750,6 +893,8 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
 #log div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #log div:last-child { color: var(--cream); }
 #table.portrait #log, #table.compact #log { display: none; }
+/* with my own picture in the corner, the log sits above it */
+#table:has(#local-video-wrap.has-video) #log { bottom: calc(52px + clamp(72px, calc(var(--cw) * 1.6), 150px) * 0.75); }
 
 #toast {
   position: absolute; left: 50%; top: 60px; transform: translateX(-50%);
@@ -779,6 +924,14 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
   font-size: 0.92rem; line-height: 1.35;
 }
 .knock-text { flex: 1 1 200px; }
+/* small screens: a one-line notice the host opens, so a request never lands
+   on top of the bid dialog or the menu */
+.knock-toggle { display: none; align-self: flex-start; }
+@media (max-width: 700px), (max-height: 500px) {
+  #knock-bar { left: max(8px, env(safe-area-inset-left)); transform: none; max-height: calc(100% - 20px); overflow-y: auto; }
+  .knock-toggle { display: block; }
+  #knock-bar.collapsed .knock { display: none; }
+}
 .knock-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* ── CAM CONTROLS ── */
@@ -841,13 +994,6 @@ body.solo #cam-controls { display: none !important; }
 .meld-modal-name { font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--brass-md); }
 .meld-modal-total { font-family: var(--font-display); font-weight: 700; font-size: 1.5rem; color: var(--brass-lt); line-height: 1.2; }
 .meld-modal-breakdown { font-size: 0.82rem; color: var(--cream-dim); line-height: 1.55; }
-.exchange-note {
-  display: flex; align-items: center; justify-content: center; gap: 5px; flex-wrap: wrap;
-  margin-top: 0.8rem; padding: 0.55rem 0.8rem;
-  background: rgba(210,169,85,0.12); border: 1px solid var(--brass-dk); border-radius: var(--r-md);
-  font-size: 0.9rem; color: var(--cream);
-}
-
 .round-rows { font-size: 0.9rem; line-height: 1.6; text-align: left; }
 .round-row { display: flex; justify-content: space-between; gap: 1rem; padding: 4px 0; border-bottom: 1px solid rgba(210,169,85,0.1); }
 .round-row .rl { color: var(--cream-dim); }
@@ -916,6 +1062,7 @@ body.four-color .review-card.suit-C { color: var(--card-green); }
   .panel-divider { width: 100%; height: 34px; }
   .panel-divider::before { top: 50%; bottom: auto; left: 8%; right: 8%; width: auto; height: 1px; }
   .rules-grid, .hr-grid { grid-template-columns: 1fr; }
+  .lobby-player-grid { grid-template-columns: minmax(0, 1fr); }
   #review-content { grid-template-columns: 1fr; }
   /* "Play vs Computer" must not be hiding below the fold */
   .solo-bar { order: -1; }
@@ -940,9 +1087,20 @@ body.four-color .review-card.suit-C { color: var(--card-green); }
   #top-bar { grid-template-columns: auto 1fr; grid-template-areas: "score actions" "tracker tracker"; }
   #top-actions { justify-content: flex-end; }
   #tracker { justify-content: flex-start; font-size: 0.78rem; gap: 6px 10px; }
-  .trump-opts { grid-template-columns: 1fr 1fr; }
   #action-panel, .table-panel { padding: 12px 12px; }
   #last-trick-cards { grid-template-columns: repeat(2, auto); }
+}
+/* the narrowest phones: the bar keeps to its width */
+@media (max-width: 370px) {
+  #top-bar { column-gap: 8px; }
+  #score-display { gap: 6px; }
+  #trump-display { padding: 4px 9px; }
+  .trump-word { display: none; }
+  .trump-btn { gap: 6px; padding: 8px; }
+}
+/* a phone on its side: my partner's picture sits beside the name, not over the cards */
+@media (max-height: 520px) {
+  .seat[data-pos="north"] .seat-video-wrap { position: absolute; top: 0; right: calc(100% + 6px); }
 }
 @media (max-height: 460px) {
   #top-bar { min-height: 38px; }

@@ -177,6 +177,29 @@ check(r.rules === 'no_peek' && r.goal === 300, 'the game runs on the host\'s hou
 
 // Bob (west) bids so the humans exercise pass / no-peek return too
 const bobBids = i => i === 1 ? 'min' : 'pass';
+// first to the meld: everyone sees the same cards laid out, the bid winner's first
+await driveUntil(pages, async () => (await Promise.all(pages.map(p => p.evaluate(() =>
+  V && V.phase === 'meld' && document.getElementById('meld-board').classList.contains('visible'))))).every(Boolean),
+  { bid: bobBids, label: 'hand 1 (to the meld)' });
+r = await Promise.all(pages.map(p => p.evaluate(() => ({
+  me: myPos, bidder: V.highBidder,
+  first: document.querySelector('#meld-board .spread-name')?.textContent,
+  rows: [...document.querySelectorAll('#meld-board .spread')].map(b => b.querySelector('.spread-total').textContent + ':' +
+    [...b.querySelectorAll('.mcard')].map(c => c.getAttribute('aria-label').replace(', trump', '')).join(',')).join(' | '),
+  mine: document.querySelectorAll('.anim-card.my-card').length,
+  fresh: document.querySelectorAll('.anim-card.my-card.received-anim').length,
+  tint: [...document.querySelectorAll('.anim-card.my-card')].every(e => e.classList.contains('trump-suit') === (e.dataset.key.slice(-2, -1) === V.trump)),
+}))));
+const truth = await alice.evaluate(() => {
+  const order = [G.highBidder]; while (order.length < 4) order.push(leftOf(order[order.length - 1]));
+  return order.map(p => G.meld[p] + ':' + G.meldCards[p].map(c => cardLabel(c)).join(',')).join(' | ');
+});
+check(r.every(v => v.rows === truth && v.mine === 12 && v.tint) && r.every(v => v.first === (v.me === v.bidder ? 'You' : 'Bob') + ' · bidder'),
+  'at the meld every player sees the same cards laid out, bid winner first, with their own hand still in view',
+  `host: ${truth}; players: ${JSON.stringify(r)}`);
+const PARTNER = { south: 'north', north: 'south', east: 'west', west: 'east' };
+check(r.every(v => v.fresh === (v.me === v.bidder || v.me === PARTNER[v.bidder] ? 3 : 0)),
+  'only those who exchanged cards have cards marked NEW', `marked: ${r.map(v => v.me + ':' + v.fresh).join()}`);
 await driveUntil(pages, async () => (await Promise.all(pages.map(p => snapshot(p)))).every(s => s.roundModal || s.overModal),
   { bid: bobBids, label: 'hand 1' });
 const views = await Promise.all(pages.map(p => p.evaluate(() => ({ scores: V.scores, hist: V.history.length, log: logHistory.join(' | '),
@@ -216,7 +239,7 @@ r = await mallory.evaluate(async code => {
   await new Promise(res => setTimeout(res, 1200));
   return window.__got.map(m => m.type);
 }, code);
-check(r.includes('waiting') && r.every(t => t === 'waiting' || t === 'pong'),
+check(r.includes('waiting') && r.every(t => t === 'waiting' || t === 'pong' || t === 'ping'),
   'a stranger with the code (even using a player\'s name) is told to wait and is sent nothing else', `stranger got: ${JSON.stringify(r)}`);
 await alice.waitForSelector('#knock-bar.visible .knock', { timeout: 5000 })
   .then(() => ok('the host is asked whether to let them in'), () => fail('the host was not asked about the newcomer'));
@@ -401,7 +424,7 @@ await late.waitForFunction(() => /waiting for the host/.test(document.getElement
   .then(() => ok('a newcomer to a running game is told the host has to let them in'), () => fail('newcomer was not told to wait'));
 await alice.waitForSelector('#knock-bar.visible .knock', { timeout: 5000 }).catch(() => {});
 r = { late: await late.evaluate(() => ({ inGame: document.getElementById('game').classList.contains('active'), view: typeof V !== 'undefined' && !!V, pos: myPos })),
-      host: await alice.evaluate(() => ({ north: playerMap.north.away === true && !dataConns.north, offers: [...document.querySelectorAll('#knock-bar [data-arg]')].map(b => b.textContent) })) };
+      host: await alice.evaluate(() => ({ north: playerMap.north.away === true && !dataConns.north, offers: [...document.querySelectorAll('#knock-bar .knock [data-arg]')].map(b => b.textContent) })) };
 check(!r.late.inGame && !r.late.view && !r.late.pos && r.host.north, 'until then they have no seat and see no cards — an absent player\'s chair cannot be taken by name',
   `before the host answered: ${JSON.stringify(r)}`);
 check(r.host.offers.join('|') === 'Cara (away) · your partner|Ace (computer)|Turn away', 'the host is offered the free chairs to seat them in', `offers: ${JSON.stringify(r.host.offers)}`);
@@ -440,6 +463,18 @@ r = await solo.evaluate(() => ({ peer: peer === null, busy: lobbyBusy, joined, o
   status: document.getElementById('join-status').textContent, banner: document.getElementById('resume-banner').style.display !== 'none' }));
 check(r.peer && !r.busy && !r.joined && !r.overlay && r.status === '' && r.banner, 'cancelling a rejoin while it is still connecting stops it for good', `after cancel: ${JSON.stringify(r)}`);
 await solo.close();
+
+console.log('\n── the host leaves ──');
+const guest = (await late.evaluate(() => joined).catch(() => false)) ? late : bob;
+await alice.evaluate(() => leaveTable());      // ("this closes the table for everyone" is answered yes by the dialog handler)
+await guest.waitForFunction(() => document.getElementById('reconnect-overlay').classList.contains('visible') &&
+  /host has closed this table/.test(document.getElementById('reconnect-text').textContent), null, { timeout: 8000 })
+  .then(() => ok('when the host leaves, the guests are told the table has closed'), () => fail('a guest was not told that the host closed the table'));
+await guest.waitForTimeout(4000);
+r = await guest.evaluate(() => ({ reconnecting, text: document.getElementById('reconnect-text').textContent,
+  btn: document.getElementById('reconnect-retry').textContent, saved: sessionStorage.getItem('pinochle-client'), cam: localStream === null }));
+check(!r.reconnecting && /closed/.test(r.text) && r.btn === 'Back to the lobby' && r.saved === null && r.cam,
+  'and they stop trying to get back to it', `guest after the host left: ${JSON.stringify(r)}`);
 
 if (errors.length) fail('page errors:\n  ' + [...new Set(errors)].join('\n  '));
 await browser.close();

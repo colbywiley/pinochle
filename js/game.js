@@ -19,9 +19,9 @@ let dealHoldUntil = 0;    // bots wait for the deal animation to finish
 // Pacing (a house setting): how long things stay on screen and how
 // quickly the computer players act. All times in milliseconds.
 const PACE = {
-  relaxed: { trick: 2400, botPlay: [1000, 1700], botOther: [1300, 2100], deal: 5400, meldMax: 60000 },
-  normal:  { trick: 1700, botPlay: [650, 1200],  botOther: [900, 1600],  deal: 4700, meldMax: 40000 },
-  fast:    { trick: 1000, botPlay: [300, 600],   botOther: [450, 850],   deal: 2500, meldMax: 25000 },
+  relaxed: { trick: 2400, botPlay: [1000, 1700], botOther: [1300, 2100], deal: 5400, meldMax: 90000 },
+  normal:  { trick: 1700, botPlay: [650, 1200],  botOther: [900, 1600],  deal: 4700, meldMax: 60000 },
+  fast:    { trick: 1000, botPlay: [300, 600],   botOther: [450, 850],   deal: 2500, meldMax: 30000 },
 };
 function pace() { return PACE[G && G.rules && G.rules.pace] || PACE.normal; }
 
@@ -422,6 +422,10 @@ function onClientReceive(msg) {
       onSeatReplaced();
       break;
 
+    case 'closed':
+      onTableClosed();
+      break;
+
     case 'kicked':
       // Start from a clean page: nothing of this table (seats, the host's
       // locked rules, the camera) may leak into whatever is done next
@@ -434,6 +438,7 @@ function onClientReceive(msg) {
 
     case 'error': {
       const text = String(msg.error || '').slice(0, 160);
+      if (typeof movedOn !== 'undefined') movedOn = null;     // the move was refused: another may be made
       if (pendingJoin) {
         // the host answered our request for a seat with "no"
         joinRefusal = text || 'Could not join';

@@ -186,6 +186,146 @@ const CASES = {
     await context.close();
   },
 
+  // What the table shows around the exchange and the meld
+  async 'the table: trump picker, new cards, meld laid out'() {
+    const { page, context, errors } = await newPage();
+    await startPractice(page, { pace: 'fast', passPeek: 'no_peek' });
+    const SIZES = [[1440, 900], [844, 390], [390, 700], [1024, 600]];
+    /** Is my whole hand on screen, and clear of the panel in the middle of the table? */
+    const handClear = panelId => page.evaluate(id => {
+      const p = document.getElementById(id).getBoundingClientRect();
+      const cards = [...document.querySelectorAll('.anim-card.my-card')].map(e => e.getBoundingClientRect());
+      return {
+        cards: cards.length,
+        panel: p.width > 0 && p.left >= -1 && p.right <= innerWidth + 1 && p.top >= -1 && p.bottom <= innerHeight + 1,
+        covered: cards.filter(r => !(r.right <= p.left || r.left >= p.right || r.bottom <= p.top || r.top >= p.bottom)).length,
+        off: cards.filter(r => r.top < 0 || r.left < -1 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1).length,
+      };
+    }, panelId);
+    const atEachSize = async (panelId, what) => {
+      const bad = [];
+      for (const [w, h] of SIZES) {
+        await page.setViewportSize({ width: w, height: h });
+        await page.waitForTimeout(450);
+        const r = await handClear(panelId);
+        if (r.cards !== 12 || !r.panel || r.covered || r.off) bad.push(`${w}×${h} ${JSON.stringify(r)}`);
+      }
+      await page.setViewportSize({ width: SIZES[0][0], height: SIZES[0][1] });
+      await page.waitForTimeout(450);
+      if (bad.length) fail(`${what}: ${bad.join('; ')}`);
+      else ok(`${what} at ${SIZES.map(z => z.join('×')).join(', ')}`);
+    };
+    /** No card is ever see-through, and nothing is laid over a card to dim it */
+    const solid = () => page.evaluate(() => [...document.querySelectorAll('.anim-card')].filter(c => {
+      const parts = [c, c.querySelector('.anim-card-inner'), c.querySelector('.anim-card-front, .anim-card-back-flat')].filter(Boolean);
+      const front = c.querySelector('.anim-card-front');
+      return parts.some(x => getComputedStyle(x).opacity !== '1') ||
+             (front && getComputedStyle(front, '::after').content !== 'none');
+    }).length);
+
+    // bidding the minimum every time wins the auction sooner or later
+    let { s } = await playUntil(page, s => s.trumpPanel || s.roundModal, { bid: 'min' });
+    if (!s.trumpPanel) { fail('could not win the bid to name trump'); await context.close(); return; }
+    await atEachSize('action-panel', 'while naming trump the whole hand is on show, clear of the picker');
+    const lit = await page.evaluate(() => document.querySelectorAll('.anim-card.my-card.disabled-anim').length);
+    if (lit) fail(`${lit} cards are shaded while naming trump`);
+    const suit = await page.evaluate(() => { const c = V.hands[myPos][0].s; return c; });
+    await page.hover(`.trump-btn[data-suit="${suit}"]`);
+    const eyed = await page.evaluate(q => ({ eye: document.getElementById('table').dataset.eye,
+      lifted: getComputedStyle(document.querySelector(`.anim-card.my-card.suit-${q} .anim-card-inner`)).transform !== 'none' }), suit);
+    if (eyed.eye !== suit || !eyed.lifted) fail(`pointing at a suit does not lift its cards: ${JSON.stringify(eyed)}`);
+    else ok('pointing at a suit in the picker lifts those cards out of the hand');
+    await page.mouse.move(5, 5);
+
+    // on to the meld: partner passes face down, I send three back unseen
+    ({ s } = await playUntil(page, s => s.phase === 'meld' || s.roundModal, { bid: 'min' }));
+    if (s.phase !== 'meld') { fail('the hand never reached the meld'); await context.close(); return; }
+    await page.waitForSelector('#meld-board.visible', { timeout: 5000 });
+    const meldAt = Date.now();
+    const fresh = await page.evaluate(() => ({
+      raised: document.querySelectorAll('.anim-card.my-card.raised-anim').length,
+      marked: [...document.querySelectorAll('.anim-card.my-card.received-anim')].map(e => e.dataset.key).sort().join(),
+      passed: [...V.passedIds].sort().join(), n: V.rules.passCount,
+      lift: (() => { const e = document.querySelector('.anim-card.my-card.raised-anim .anim-card-inner'); return e ? new DOMMatrix(getComputedStyle(e).transform).m42 : 0; })(),
+    }));
+    if (fresh.raised !== fresh.n || fresh.marked !== fresh.passed) fail(`the cards I was passed are not raised and marked: ${JSON.stringify(fresh)}`);
+    else ok(`no peek: once the exchange is over the ${fresh.n} new cards stand up out of the hand, marked NEW`);
+
+    // the recital: one player at a time, until everything is on the table
+    await page.waitForFunction(() => [...document.querySelectorAll('#meld-board .spread-total, #meld-note')]
+      .every(x => getComputedStyle(x).visibility === 'visible'), null, { timeout: 15000 }).catch(() => {});
+    const meld = await page.evaluate(() => {
+      const order = [V.highBidder]; while (order.length < 4) order.push(leftOf(order[order.length - 1]));
+      const boxes = [...document.querySelectorAll('#meld-board .spread')];
+      const key = c => c.r + c.s;
+      return {
+        mine: V.highBidder === myPos, boxes: boxes.length, phase: V.phase,
+        ready: !!document.getElementById('meld-ready-btn').offsetParent,
+        rows: boxes.map((b, i) => {
+          const pos = order[i];
+          const laid = [...b.querySelectorAll('.mcard')].map(c => c.getAttribute('aria-label'));
+          const hand = G.hands[pos].map(key), want = V.meldCards[pos].map(key);
+          const held = want.every(k => { const at = hand.indexOf(k); if (at < 0) return false; hand.splice(at, 1); return true; });
+          return {
+            name: b.querySelector('.spread-name').textContent, expect: who(pos) + (i === 0 ? ' · bidder' : ''),
+            total: +b.querySelector('.spread-total').textContent, meld: V.meld[pos],
+            lines: [...b.querySelectorAll('.sl-pts')].reduce((n, x) => n + +x.textContent, 0),
+            nLines: b.querySelectorAll('.spread-lines li').length, nBreak: V.meldBreak[pos].length,
+            cards: laid.length, want: want.length, held,
+            shown: [...b.querySelectorAll('.spread-head, .mslot, .spread-lines li, .spread-total')].every(x => getComputedStyle(x).visibility === 'visible'),
+          };
+        }),
+      };
+    });
+    const wrong = meld.rows.filter(r => r.name !== r.expect || r.total !== r.meld || r.lines !== r.meld || r.nLines !== r.nBreak ||
+                                        r.cards !== r.want || !r.held || !r.shown || (r.meld > 0) !== (r.cards > 0));
+    if (meld.boxes !== 4 || !meld.mine || wrong.length) fail(`the meld on the table is wrong: ${JSON.stringify({ ...meld, rows: wrong })}`);
+    else ok(`meld is laid out on the table, bid winner first then clockwise: each player's cards, every score on its own line (${meld.rows.map(r => r.meld).join(' / ')})`);
+    if (meld.phase !== 'meld' || !meld.ready) fail('play began before I said I was ready');
+    else ok('the meld stays on the table until I am ready');
+    await atEachSize('meld-board', 'the meld leaves my own hand in view');
+
+    await page.waitForTimeout(Math.max(0, 5200 - (Date.now() - meldAt)));     // (the new cards stand for 4.5 s)
+    const settled = await page.evaluate(() => ({ raised: document.querySelectorAll('.raised-anim').length, marked: document.querySelectorAll('.received-anim').length }));
+    if (settled.raised || settled.marked !== fresh.n) fail(`new cards should settle back but keep their mark: ${JSON.stringify(settled)}`);
+    else ok('after a few seconds the new cards settle back into the hand, still marked');
+
+    const trump = await page.evaluate(() => {
+      const mine = [...document.querySelectorAll('.anim-card.my-card')];
+      const isTrump = e => e.dataset.key.slice(-2, -1) === V.trump;
+      const tint = e => getComputedStyle(e.querySelector('.anim-card-front')).backgroundImage;
+      const plain = mine.find(e => !isTrump(e) && !e.querySelector('.face-card'));
+      return { n: mine.filter(isTrump).length,
+               classed: mine.every(e => e.classList.contains('trump-suit') === isTrump(e)),
+               tinted: mine.filter(isTrump).every(e => tint(e).includes('gradient') && (!plain || tint(e) !== tint(plain))) };
+    });
+    if (!trump.n || !trump.classed || !trump.tinted) fail(`trump cards in my hand are not highlighted: ${JSON.stringify(trump)}`);
+    else ok(`all ${trump.n} trump cards in my hand are tinted`);
+    if (await solid()) fail('a card is see-through or has something laid over it (meld)');
+
+    await page.click('#meld-ready-btn');
+    await page.waitForFunction(() => V.phase === 'playing' && !document.getElementById('meld-board').classList.contains('visible'), null, { timeout: 8000 })
+      .then(() => ok('Ready clears the meld away and play begins'), () => fail('play did not begin after Ready'));
+
+    // play the hand out: shaded cards stay solid, and a played card carries no hand markings
+    let shaded = 0, marks = 0, seeThrough = 0;
+    await playUntil(page, async s => {
+      const r = await page.evaluate(() => ({
+        shaded: [...document.querySelectorAll('.anim-card.my-card.disabled-anim .anim-card-front')].filter(f => getComputedStyle(f).filter.includes('brightness')).length,
+        marks: document.querySelectorAll('.trick-card-anim.trump-suit, .trick-card-anim.received-anim, .trick-card-anim.raised-anim').length }));
+      shaded += r.shaded; marks += r.marks;
+      if (r.shaded) seeThrough += await solid();
+      return s.roundModal || s.overModal;
+    }, { bid: 'min' });
+    if (marks) fail('a card on the table still carries its trump tint or NEW mark');
+    else ok('once played, a card loses the trump tint');
+    if (!shaded) fail('no unplayable card was ever shaded');
+    else if (seeThrough) fail('a shaded card is see-through or has an overlay');
+    else ok('cards that cannot be played are shaded but solid: nothing shows through, nothing is laid over them');
+    if (errors.length) fail('page errors: ' + errors.join(' | '));
+    await context.close();
+  },
+
   // House-rule variants through to game over, then "Play again"
   async 'variants to game over and play again'() {
     const { page, context, errors } = await newPage({}, { reducedMotion: 'reduce' });
@@ -207,7 +347,7 @@ const CASES = {
       await page.click('#next-round-btn');
       await page.waitForFunction(n => V.dealNum > n, r.s.dealNum, { timeout: 15000 });
     }
-    if ([...hints].some(h => /beat|head|trump it/.test(h))) fail(`follow-suit rules still show must-head wording: ${[...hints].join(' / ')}`);
+    if ([...hints].some(h => /beat|head|trump it|must trump/.test(h))) fail(`follow-suit rules still show must-head wording: ${[...hints].join(' / ')}`);
     else ok(`hints follow the house rules (${[...hints].slice(0, 2).join(' / ')})`);
     const over = await page.evaluate(() => ({
       winner: V.winner, title: document.getElementById('winner-text').textContent,
@@ -270,13 +410,16 @@ const CASES = {
   },
 };
 
+let ran = 0;
 for (const [name, run] of Object.entries(CASES)) {
   if (only.length && !only.some(o => name.includes(o))) continue;
+  ran++;
   console.log(`\n── ${name} ──`);
   try { await run(); }
   catch (e) { fail(`${name}: ${e.message.split('\n')[0]}`); }
 }
 
+if (!ran) fail(`no test case matches ${only.join(', ')} (cases: ${Object.keys(CASES).join(', ')})`);
 await browser.close();
 site.close();
 console.log(rep.failures ? `\n${rep.failures} FAILURES` : '\nE2E PASSED');

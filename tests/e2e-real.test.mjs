@@ -13,7 +13,7 @@ import { requireDev, requirePlaywright, serve, blockExternal, watchErrors, snaps
 const peerLib = requireDev('peer');
 if (!peerLib) {
   console.log('SKIPPED: the "peer" package is not installed (run npm install to enable this test)');
-  process.exit(0);
+  process.exit(process.env.CI ? 1 : 0);      // on CI a suite that did not run has not passed
 }
 const { chromium } = requirePlaywright();
 const rep = reporter();
@@ -147,6 +147,11 @@ check(await drive(pages, async () => (await Promise.all(pages.map(p => snapshot(
 // ── leaving turns the camera off ──
 await bob.evaluate(() => { window.__tracks = localStream.getTracks(); leaveTable(); });
 await bob.waitForSelector('#lobby', { state: 'visible', timeout: 10000 }).catch(() => {});
+await bob.waitForFunction(() => typeof joined !== 'undefined' && !joined && typeof localStream !== 'undefined', null, { timeout: 10000 }).catch(() => {});
+r = await bob.evaluate(() => ({ joined, stream: localStream === null,
+  controls: getComputedStyle(document.getElementById('cam-controls')).display === 'none',
+  lobby: !document.getElementById('game').classList.contains('active') }));
+check(!r.joined && r.stream && r.controls && r.lobby, 'leaving the table turns the camera off and returns to the lobby', `after leaving: ${JSON.stringify(r)}`);
 const lost = await open('lost');
 await lost.fill('#join-name', 'Lost'); await lost.fill('#room-input', 'ZZZZZ'); await lost.click('#join-btn');
 await lost.waitForFunction(() => document.getElementById('join-status').textContent.includes('No table found'), null, { timeout: 30000 }).catch(() => {});

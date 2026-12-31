@@ -115,6 +115,7 @@ function newRound(prevState, rules, opts) {
     trickPts:     { ns:0, ew:0 },
     meld:         { south:0, west:0, north:0, east:0 },
     meldBreak:    { south:[], west:[], north:[], east:[] },
+    meldCards:    { south:[], west:[], north:[], east:[] }, // the cards each player lays down to show it
     scores:       prevState ? { ...prevState.scores } : { ns:0, ew:0 },
     roundNum:     prevState ? prevState.roundNum + (redeal ? 0 : 1) : 1,
     lastRoundResult: null,
@@ -235,6 +236,7 @@ function computeMelds(state) {
     const m = calcMeld(state.hands[p], state.trump);
     state.meld[p]      = m.score;
     state.meldBreak[p] = m.breakdown;
+    (state.meldCards || (state.meldCards = {}))[p] = m.cards;
   }
 }
 

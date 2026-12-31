@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, join, extname } from 'node:path';
+import { dirname, join, extname, normalize, sep } from 'node:path';
 
 export const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -42,13 +42,16 @@ export async function serve({ stubPeer = false } = {}) {
       let path = req.url.split('?')[0];
       if (path === '/') path = '/index.html';
       if (stubPeer && path === '/js/vendor/peerjs.min.js') path = '/tests/peer-stub.js';
-      const data = await readFile(join(root, path));
-      res.writeHead(200, { 'Content-Type': MIME[extname(path)] || 'application/octet-stream' });
+      // only this checkout, only this machine
+      const file = normalize(join(root, decodeURIComponent(path)));
+      if (!file.startsWith(root + sep)) throw new Error('outside the project');
+      const data = await readFile(file);
+      res.writeHead(200, { 'Content-Type': MIME[extname(file)] || 'application/octet-stream' });
       res.end(data);
     } catch { res.writeHead(404); res.end(); }
   });
-  await new Promise(r => server.listen(0, r));
-  return { url: `http://localhost:${server.address().port}/`, close: () => server.close() };
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${server.address().port}/`, close: () => server.close() };
 }
 
 /** Keep pages hermetic: nothing outside localhost is ever requested */
@@ -85,7 +88,7 @@ export const snapshot = page => page.evaluate(() => {
     trumpPanel: !!document.querySelector('#action-panel .trump-btn'),
     passPanel: shown('pass-panel'),
     returnPanel: shown('return-panel'),
-    meldModal: vis('meld-modal'),
+    meldBoard: vis('meld-board') && !!document.getElementById('meld-ready-btn')?.offsetParent,
     roundModal: vis('round-modal'),
     overModal: vis('gameover-modal'),
     reconnecting: vis('reconnect-overlay'),
@@ -122,7 +125,12 @@ export async function activateCard(page, key, how = 'script') {
     return;
   }
   if (how === 'keyboard') {
-    await page.evaluate(k => document.querySelector(`.anim-card.my-card[data-key="${k}"]`).focus(), key);
+    // key presses only: H moves focus into the hand, Home and the arrows walk it
+    const focused = () => page.evaluate(() => document.activeElement?.dataset?.key || null);
+    await page.keyboard.press('h');
+    await page.keyboard.press('Home');
+    for (let i = 0; i < 24 && await focused() !== key; i++) await page.keyboard.press('ArrowRight');
+    if (await focused() !== key) throw new Error(`card ${key} cannot be reached from the keyboard`);
     await page.keyboard.press('Enter');
     return;
   }
@@ -139,11 +147,25 @@ const firstKeys = (page, n, extra = '') => page.evaluate(([n, extra]) =>
  * Modals can be closed by another player between snapshot and click, so
  * every click is guarded by what is on screen now.
  */
+/** Reach a control with Tab alone, then press Enter on it (false if it is not on screen) */
+async function pressButton(page, sel) {
+  const state = () => page.evaluate(q => { const b = document.querySelector(q);
+    return !b || b.disabled || b.offsetParent === null ? 'absent' : document.activeElement === b ? 'focused' : 'there'; }, sel);
+  for (let i = 0; i < 80; i++) {
+    const st = await state();
+    if (st === 'absent') return false;
+    if (st === 'focused') { await page.keyboard.press('Enter'); return true; }
+    await page.keyboard.press('Tab');
+  }
+  throw new Error(`${sel} cannot be reached with Tab`);
+}
+
 export async function act(page, s, opts = {}) {
   const how = opts.how || 'script';
-  const click = sel => page.evaluate(q => { const b = document.querySelector(q); if (b && !b.disabled && b.offsetParent !== null) { b.click(); return true; } return false; }, sel);
+  const click = how === 'keyboard' ? sel => pressButton(page, sel)
+    : sel => page.evaluate(q => { const b = document.querySelector(q); if (b && !b.disabled && b.offsetParent !== null) { b.click(); return true; } return false; }, sel);
 
-  if (s.meldModal)  return (await click('#meld-modal.visible #meld-ready-btn')) ? 'meld' : null;
+  if (s.meldBoard)  return (await click('#meld-board.visible #meld-ready-btn')) ? 'meld' : null;
   if (s.trumpPanel) return (await click('#action-panel .trump-btn')) ? 'trump' : null;
   if (s.bidPanel) {
     const wantBid = opts.bid === 'min' || s.stuck;
