@@ -155,6 +155,8 @@ const connSeen = new WeakMap();   // conn -> time of last message
 /** Route incoming data messages. On the host, conn._seat names the sender's
  *  seat (it is assigned by the host, never taken from the message). */
 function wireDataConn(conn) {
+  if (conn._wired) return;          // a joiner who waited to be let in is wired already
+  conn._wired = true;
   connSeen.set(conn, Date.now());
   conn.on('data', msg => {
     if (!msg || typeof msg !== 'object') return;
@@ -185,7 +187,9 @@ function startHeartbeat() {
   if (heartbeatTimer) return;
   heartbeatTimer = setInterval(() => {
     const now = Date.now();
-    for (const conn of Object.values(dataConns)) {
+    // seated players, and (host) anyone still waiting to be let in
+    const conns = Object.values(dataConns).concat(isHost ? [...knocks.values()].map(k => k.conn) : []);
+    for (const conn of conns) {
       if (!conn) continue;
       sendConn(conn, { type: 'ping' });
       const seen = connSeen.get(conn) || now;

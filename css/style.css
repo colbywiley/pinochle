@@ -761,6 +761,26 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
 }
 #toast.visible { display: block; }
 
+/* ── HOST: SOMEONE ASKS TO JOIN MID-GAME (above every dialog) ── */
+#knock-bar {
+  position: fixed; z-index: 320;
+  top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: min(94vw, 640px);
+  display: none; flex-direction: column; gap: 8px;
+}
+#knock-bar.visible { display: flex; }
+.knock {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+  padding: 10px 14px;
+  background: var(--surface-solid);
+  border: 1px solid var(--brass);
+  border-radius: var(--r-md);
+  box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  font-size: 0.92rem; line-height: 1.35;
+}
+.knock-text { flex: 1 1 200px; }
+.knock-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
 /* ── CAM CONTROLS ── */
 #cam-controls {
   position: fixed; right: max(10px, env(safe-area-inset-right)); bottom: max(10px, env(safe-area-inset-bottom));

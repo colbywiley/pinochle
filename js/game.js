@@ -25,6 +25,11 @@ const PACE = {
 };
 function pace() { return PACE[G && G.rules && G.rules.pace] || PACE.normal; }
 
+// A player whose connection dropped is usually on their way back (a refresh,
+// a wifi blip, the host resuming). The computer waits this long before it
+// makes a move for them, so it never plays their hand out from under them.
+let awayGraceMs = 15000;
+
 // ── Host receive ──────────────────────────────────────────────
 
 function onHostReceive(msg, fromPos) {
@@ -127,6 +132,13 @@ function handleHostAction(msg, fromPos) {
       hostLog(`The computer is playing for ${info.name}`);
       for (const c of Object.values(dataConns)) sendConn(c, { type:'roster', playerMap: publicPlayerMap() });
       broadcastGameState();
+      break;
+    }
+
+    case 'leave': {
+      // A guest is leaving on purpose: the computer takes over without waiting
+      const c = dataConns[fromPos];
+      if (fromPos !== myPos && c) c._left = true;
       break;
     }
 
@@ -236,6 +248,7 @@ function broadcastGameState() {
   }
   applyGameState(buildPlayerView(G, myPos));
   saveHostState();
+  renderKnocks();           // the chairs on offer to anyone waiting may have changed
   maybeScheduleBot();
 }
 
@@ -316,7 +329,12 @@ function maybeScheduleBot() {
   if (!actor || !isBotSeat(actor)) return;
 
   const [lo, hi] = G.phase === 'playing' ? pace().botPlay : pace().botOther;
-  const delay = lo + Math.random() * (hi - lo) + Math.max(0, dealHoldUntil - Date.now());
+  let delay = lo + Math.random() * (hi - lo) + Math.max(0, dealHoldUntil - Date.now());
+  // someone who just dropped gets a moment to come back before the stand-in acts
+  const seat = playerMap[actor];
+  if (seat.away && seat.awayAt && !dataConns[actor]) {
+    delay = Math.max(delay, seat.awayAt + awayGraceMs - Date.now());
+  }
 
   // Start the heavy thinking now, in slices, so it is done when the "think
   // time" is up and never stalls an animation frame
@@ -395,25 +413,38 @@ function onClientReceive(msg) {
       applyGameState(msg.state);
       break;
 
-    case 'kicked':
-      leaving = true;
-      storeDel(sessionStorage, CLIENT_SAVE_KEY);
-      resetLobbyConnection();
-      leaving = false;
-      document.getElementById('guest-lobby').style.display = 'none';
-      document.getElementById('join-form').style.display = '';
-      document.getElementById('panel-create').classList.remove('is-disabled');
-      document.querySelector('.solo-bar').style.display = '';
-      setStatus('join', '⚠ The host removed you from the table.');
+    case 'waiting':
+      // a game is under way: the host has to let us in, however long that takes
+      if (pendingJoin) { pendingJoin.hold(); onWaitingForHost(); }
       break;
 
-    case 'error':
-      if (!document.getElementById('game').classList.contains('active')) {
-        setStatus('join', '⚠ ' + String(msg.error || 'Could not join').slice(0, 160));
-        if (pendingJoin) pendingJoin.resolve(false);
+    case 'replaced':
+      onSeatReplaced();
+      break;
+
+    case 'kicked':
+      // Start from a clean page: nothing of this table (seats, the host's
+      // locked rules, the camera) may leak into whatever is done next
+      leaving = true;
+      storeDel(sessionStorage, CLIENT_SAVE_KEY);
+      storeSet(sessionStorage, FLASH_KEY, 'The host removed you from the table.');
+      try { peer?.destroy(); } catch {}
+      location.href = location.pathname;
+      break;
+
+    case 'error': {
+      const text = String(msg.error || '').slice(0, 160);
+      if (pendingJoin) {
+        // the host answered our request for a seat with "no"
+        joinRefusal = text || 'Could not join';
+        if (!document.getElementById('game').classList.contains('active')) setStatus('join', '⚠ ' + joinRefusal);
+        pendingJoin.resolve(false);
+      } else if (document.getElementById('game').classList.contains('active')) {
+        showToast(text);
       } else {
-        showToast(String(msg.error || '').slice(0, 160));
+        setStatus('join', '⚠ ' + (text || 'Could not join'));
       }
       break;
+    }
   }
 }

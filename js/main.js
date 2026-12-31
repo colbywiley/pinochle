@@ -27,12 +27,25 @@ const BOT_NAMES  = ['Ace', 'Ruby', 'Jasper'];
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // no look-alikes (I L O 0 1)
 const HOST_SAVE_KEY   = 'pinochle-host';
 const CLIENT_SAVE_KEY = 'pinochle-client';
+const FLASH_KEY = 'pinochle-flash';   // one message to show after a reload
 const HOST_SAVE_MAX_AGE = 6 * 60 * 60 * 1000;
 
 let lobbyBusy = false;   // guards double-clicks on Create / Join / Practice
 let joined    = false;   // guest: the host has seated us
 let leaving   = false;   // we are going away on purpose (no reconnect)
-let pendingJoin = null;  // { resolve } while waiting for the host's welcome
+let pendingJoin = null;  // { resolve, hold } while waiting for the host's welcome
+let joinAttempt = 0;     // bumped whenever a join is started or cancelled
+let joinRefusal = '';    // why the host turned our last request down ('' = it did not)
+let replacedElsewhere = false;   // guest: this seat was opened in another tab
+
+// Host: joiners we do not recognise once a game is under way wait here until
+// the host lets them in (id -> { conn, name, token })
+const knocks = new Map();
+let knockSeq = 0;
+const turnedAway = new Set();    // tokens the host said no to (this game session)
+// Host, lobby: the chair a guest was in when their connection closed, so a
+// refresh puts them back where the host seated them (token -> seat)
+const lobbySeatMemory = new Map();
 
 // ── Small utilities ───────────────────────────────────────────
 
@@ -47,7 +60,9 @@ const makeRoomCode = () => randomChars(5, CODE_ALPHABET);
 const makeToken    = () => randomChars(20, 'abcdefghijklmnopqrstuvwxyz0123456789');
 
 function cleanName(raw, fallback) {
-  const s = String(raw == null ? '' : raw).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 16);
+  // no control characters, and none of the characters the table log uses
+  // for seat placeholders ({south}, {plays|play}): a name is only ever text
+  const s = String(raw == null ? '' : raw).replace(/[\u0000-\u001f\u007f{}|]/g, '').trim().slice(0, 16);
   return s || fallback;
 }
 
@@ -123,6 +138,7 @@ function openHostLobby() {
   document.getElementById('create-form').style.display = 'none';
   document.getElementById('panel-join').classList.add('is-disabled');
   document.querySelector('.solo-bar').style.display = 'none'; // no mode-mixing
+  document.getElementById('resume-banner').style.display = 'none';   // a new table was chosen instead
   setStatus('create', '');
   updateLobbyList();
   checkStartHint();
@@ -149,39 +165,75 @@ async function joinRoom(rejoin) {
   lobbyBusy = true;
   isHost = false;
   leaving = false;
+  replacedElsewhere = false;
+  const attempt = ++joinAttempt;
+  document.getElementById('resume-banner').style.display = 'none';
 
   setStatus('join', rejoin ? `Rejoining table ${roomCode}…` : 'Connecting…');
+  let p = null;
   try {
-    peer = await initPeer(null); // random id for guests
+    p = await initPeer(null); // random id for guests
   } catch (e) {
-    setStatus('join', 'Could not reach the connection service — check your internet and try again.');
-    lobbyBusy = false;
-    return;
+    if (attempt !== joinAttempt) return;
+    if (!rejoin) {
+      setStatus('join', 'Could not reach the connection service — check your internet and try again.');
+      lobbyBusy = false;
+      offerResume();
+      return;
+    }
+    // a rejoin: the seat is still ours, so fall through and keep trying below
   }
-  peer.on('call', answerCall);
+  if (attempt !== joinAttempt) { try { p?.destroy(); } catch {} return; }   // cancelled while connecting
+  peer = p;
+  if (peer) peer.on('call', answerCall);
   document.querySelector('.solo-bar').style.display = 'none'; // no mode-mixing
   startHeartbeat();
   startLocalMedia();   // never blocks joining on the camera prompt
 
-  const ok = await connectToHost(12000);
-  if (!ok && !joined) {
-    if (!document.getElementById('join-status').textContent.startsWith('⚠')) {
-      setStatus('join', `⚠ No table found with code ${roomCode}. Check the code with your host.`);
-    }
-    resetLobbyConnection();
-    storeDel(sessionStorage, CLIENT_SAVE_KEY);
-    document.getElementById('rejoin-banner').style.display = 'none';
+  const ok = peer ? await connectToHost(12000) : false;
+  if (attempt !== joinAttempt || ok || joined) return;
+  if (rejoin && !joinRefusal) {
+    // The host is not there right now — most likely refreshing. The seat is
+    // still ours, so keep the token and keep trying instead of giving up.
+    reconnectToHost();
+    return;
   }
+  if (!joinRefusal) setStatus('join', `⚠ No table found with code ${roomCode}. Check the code with your host.`);
+  resetLobbyConnection();
+  storeDel(sessionStorage, CLIENT_SAVE_KEY);
+  document.getElementById('rejoin-banner').style.display = 'none';
+  offerResume();
+}
+
+/** Guest: the host has been asked to let us into a game that is under way */
+function onWaitingForHost() {
+  const text = 'A game is under way at this table — waiting for the host to let you in…';
+  if (reconnecting) { showReconnecting(text); return; }
+  setStatus('join', text);
+  // the same banner a rejoin uses gives them a way out
+  document.getElementById('rejoin-text').textContent = `Asking to join table ${roomCode}…`;
+  document.getElementById('rejoin-banner').style.display = 'flex';
+}
+
+/** Guest: this seat was just opened in another tab or window */
+function onSeatReplaced() {
+  replacedElsewhere = true;
+  if (pendingJoin) pendingJoin.resolve(false);
+  stopLocalMedia();      // this tab is no longer at the table: camera and microphone off
+  showReconnecting('This seat was opened in another tab or window, so this one has stepped aside.', true);
+  document.getElementById('reconnect-retry').textContent = 'Play here instead';
 }
 
 /** Open a data connection to the host; resolves true once the host seats us */
 function connectToHost(timeoutMs) {
   return new Promise(resolve => {
     if (pendingJoin) pendingJoin.resolve(false);
+    joinRefusal = '';
     let done = false;
     const finish = ok => { if (done) return; done = true; clearTimeout(timer); pendingJoin = null; resolve(ok); };
     const timer = setTimeout(() => finish(false), timeoutMs);
-    pendingJoin = { resolve: finish };
+    // hold(): the host answered "wait" — stop the clock until it decides
+    pendingJoin = { resolve: finish, hold: () => clearTimeout(timer) };
     let conn;
     try {
       conn = peer.connect('pinochle-' + roomCode, {
@@ -262,18 +314,27 @@ function uniqueName(name, forPos) {
   return name.slice(0, 12) + ' ' + randomChars(3, 'abcdefghjkmnpqrstuvwxyz');
 }
 
-/** Which seat does this joiner get? null = none available */
+/** Which seat may this joiner sit in without asking anyone? null = none.
+ *  A chair that belongs to someone is only ever handed back to the holder
+ *  of its private token — a name proves nothing. */
 function seatForJoiner(name, token) {
-  // 1. their own chair (refresh / reconnect), recognised by the private token
+  // 1. their own chair (refresh / reconnect)
   if (token) {
     const mine = POSITIONS.find(p => p !== myPos && playerMap[p] && playerMap[p].token === token);
     if (mine) return mine;
   }
-  // 2. lobby: first empty chair
-  if (!G) return JOIN_ORDER.find(p => !playerMap[p]) || null;
-  // 3. game under way: a chair whose player dropped (same name first)
-  const away = POSITIONS.filter(p => playerMap[p] && playerMap[p].away);
-  return away.find(p => playerMap[p].name === name) || away[0] || null;
+  // 2. a game is under way: everyone else has to be let in by the host
+  if (G) return null;
+  // 3. lobby: the chair they were in before a refresh, else the first empty one
+  const back = token && lobbySeatMemory.get(token);
+  if (back && !playerMap[back]) return back;
+  return JOIN_ORDER.find(p => !playerMap[p]) || null;
+}
+
+/** Chairs the host could give a newcomer mid-game: held by the computer,
+ *  with nobody connected to them */
+function openSeatsForNewcomer() {
+  return POSITIONS.filter(p => p !== myPos && playerMap[p] && playerMap[p].bot && !dataConns[p]);
 }
 
 function onIncomingDataConn(conn) {
@@ -286,39 +347,126 @@ function onIncomingDataConn(conn) {
     const token = typeof meta.token === 'string' ? meta.token.slice(0, 64) : '';
 
     const pos = seatForJoiner(name, token);
-    if (!pos) { reject(G ? 'That game is already under way and has no open seat' : 'That table is full'); return; }
+    if (pos) { seatGuest(conn, pos, name, token); return; }
+    if (!G) { reject('That table is full'); return; }
 
-    // replace whatever was on that chair (a stale connection, or the stand-in)
-    const prev = playerMap[pos];
-    const old  = dataConns[pos];
-    if (old && old !== conn) { delete dataConns[pos]; try { old.close(); } catch {} }
-    if (prev && prev.peerId && prev.peerId !== conn.peer) detachVideo(pos, prev.peerId);
-
-    const returning = !!(prev && (prev.away || prev.token === token));
-    playerMap[pos] = { name: returning ? prev.name : uniqueName(name, pos), peerId: conn.peer, token, bot: false };
-    conn._seat = pos;
-    dataConns[pos] = conn;
-    wireDataConn(conn);
-
-    sendConn(conn, { type:'welcome', pos, room: roomCode, playerMap: publicPlayerMap(),
-                     rules: G ? G.rules : readHouseRules(), started: !!G,
-                     hasCall: !!videoCalls[conn.peer] });
-    for (const [p, c] of Object.entries(dataConns)) {
-      if (p !== pos) sendConn(c, { type:'roster', playerMap: publicPlayerMap() });
-    }
-    updateLobbyList();
-    checkStartHint();
-
-    if (G) {
-      // drop them straight into the running game
-      if (returning) hostLog(`${playerMap[pos].name} is back at the table`);
-      sendConn(conn, { type:'start_game', playerMap: publicPlayerMap(), state: buildPlayerView(G, pos) });
-      broadcastGameState();
-    }
-    // The joiner normally calls us; if they have no camera they can't,
-    // so initiate from our side after a grace period
-    ensureVideoCall(conn.peer);
+    // Game under way and we do not know this player. They get nothing —
+    // no seat, no cards — unless the host decides to seat them.
+    if (G.winner || !openSeatsForNewcomer().length) { reject('That game is already under way and has no open seat'); return; }
+    if (turnedAway.has(token)) { reject('The host did not let you in'); return; }   // the host is not asked twice
+    if (knocks.size >= 4) { reject('The table is busy — try again in a moment'); return; }
+    const id = String(++knockSeq);
+    knocks.set(id, { conn, name, token });
+    wireDataConn(conn);   // answers their pings; with no seat nothing else is accepted (and a close is noticed)
+    sendConn(conn, { type:'waiting' });
+    renderKnocks();
   });
+}
+
+/** Host: answer someone waiting to be let in. arg is "<knock id>:<seat>" or "<knock id>:no" */
+function answerKnock(arg) {
+  if (!isHost) return;
+  const [id, pos] = String(arg || '').split(':');
+  const k = knocks.get(id);
+  if (!k) return;
+  if (pos === 'no' || !G || G.winner) {
+    knocks.delete(id);
+    if (pos === 'no' && k.token) { if (turnedAway.size > 60) turnedAway.clear(); turnedAway.add(k.token); }
+    sendConn(k.conn, { type:'error', error: 'The host did not let you in' });
+    setTimeout(() => { try { k.conn.close(); } catch {} }, 800);
+  } else if (openSeatsForNewcomer().includes(pos)) {
+    knocks.delete(id);
+    seatGuest(k.conn, pos, k.name, k.token);
+  }
+  renderKnocks();
+}
+
+/** Host: show who is waiting to be let in, with the chairs they could take.
+ *  When no chair is left for them, they are told so instead of left waiting. */
+function renderKnocks() {
+  const bar = document.getElementById('knock-bar');
+  if (!bar) return;
+  if (!knocks.size && !bar.firstChild) return;
+  const seats = isHost && G && !G.winner ? openSeatsForNewcomer() : [];
+  if (!seats.length) {
+    for (const k of knocks.values()) {
+      sendConn(k.conn, { type:'error', error: 'That game is already under way and has no open seat' });
+      setTimeout(() => { try { k.conn.close(); } catch {} }, 800);
+    }
+    knocks.clear();
+  }
+  const had = bar.querySelectorAll('.knock').length;
+  bar.textContent = '';
+  for (const [id, k] of knocks) {
+    const row = document.createElement('div');
+    row.className = 'knock';
+    const text = document.createElement('span');
+    text.className = 'knock-text';
+    text.textContent = `${k.name} is asking to join. Seat them in place of:`;
+    const btns = document.createElement('span');
+    btns.className = 'knock-actions';
+    for (const pos of seats) {
+      const info = playerMap[pos];
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'btn btn-sm';
+      b.textContent = (info.away ? `${info.name} (away)` : `${info.name} (computer)`) +
+                      (pos === partnerOf(myPos) ? ' · your partner' : '');
+      b.dataset.action = 'answerKnock'; b.dataset.arg = `${id}:${pos}`;
+      btns.appendChild(b);
+    }
+    const no = document.createElement('button');
+    no.type = 'button'; no.className = 'btn btn-sm btn-outline';
+    no.textContent = 'Turn away';
+    no.dataset.action = 'answerKnock'; no.dataset.arg = `${id}:no`;
+    btns.appendChild(no);
+    row.append(text, btns);
+    bar.appendChild(row);
+  }
+  bar.classList.toggle('visible', knocks.size > 0);
+  if (knocks.size > had) playSound('turn');
+}
+
+/** Host: put a guest on a chair and tell everyone */
+function seatGuest(conn, pos, name, token) {
+  // replace whatever was on that chair (a stale connection, or the stand-in)
+  const prev = playerMap[pos];
+  const old  = dataConns[pos];
+  if (old && old !== conn) {
+    delete dataConns[pos];
+    // the same seat opened somewhere else (a duplicated tab): tell the old
+    // page to step aside, or the two would take the chair from each other forever
+    sendConn(old, { type:'replaced' });
+    setTimeout(() => { try { old.close(); } catch {} }, 500);
+  }
+  if (prev && prev.peerId && prev.peerId !== conn.peer) detachVideo(pos, prev.peerId);
+
+  const returning = !!(prev && prev.token && prev.token === token);
+  const shown = returning ? prev.name : uniqueName(name, pos);
+  playerMap[pos] = { name: shown, peerId: conn.peer, token, bot: false };
+  lobbySeatMemory.delete(token);
+  conn._seat = pos;
+  dataConns[pos] = conn;
+  wireDataConn(conn);
+
+  sendConn(conn, { type:'welcome', pos, room: roomCode, playerMap: publicPlayerMap(),
+                   rules: G ? G.rules : readHouseRules(), started: !!G,
+                   hasCall: !!videoCalls[conn.peer] });
+  for (const [p, c] of Object.entries(dataConns)) {
+    if (p !== pos) sendConn(c, { type:'roster', playerMap: publicPlayerMap() });
+  }
+  updateLobbyList();
+  checkStartHint();
+
+  if (G) {
+    // drop them straight into the running game
+    hostLog(returning || !prev || prev.name === shown ? `${shown} is back at the table`
+                                                      : `${shown} takes ${prev.name}'s seat`);
+    sendConn(conn, { type:'start_game', playerMap: publicPlayerMap(), state: buildPlayerView(G, pos) });
+    broadcastGameState();
+  }
+  // The joiner normally calls us; if they have no camera they can't,
+  // so initiate from our side after a grace period
+  ensureVideoCall(conn.peer);
 }
 
 /** Host: remove a guest from the lobby */
@@ -361,7 +509,12 @@ function pickSeatForSwap(pos) {
 function onConnClosed(conn) {
   if (isHost) {
     const pos = conn._seat;
-    if (!pos || dataConns[pos] !== conn) return;   // already replaced or handled
+    if (!pos) {                                    // never seated: maybe waiting to be let in
+      for (const [id, k] of knocks) if (k.conn === conn) knocks.delete(id);
+      renderKnocks();
+      return;
+    }
+    if (dataConns[pos] !== conn) return;           // already replaced or handled
     delete dataConns[pos];
     const info = playerMap[pos];
     if (!info || info.bot) return;
@@ -369,11 +522,18 @@ function onConnClosed(conn) {
 
     if (G) {
       // a computer keeps the chair warm; the token lets its owner take it back
-      playerMap[pos] = { name: info.name, token: info.token, bot: true, away: true };
-      hostLog(`${info.name} lost connection — the computer plays on until they return`);
+      // (someone who said they were leaving is not waited for)
+      playerMap[pos] = { name: info.name, token: info.token, bot: true, away: true,
+                         awayAt: conn._left ? 0 : Date.now() };
+      hostLog(conn._left ? `${info.name} left the table — the computer plays on`
+                         : `${info.name} lost connection — the computer steps in until they return`);
       for (const c of Object.values(dataConns)) sendConn(c, { type:'roster', playerMap: publicPlayerMap() });
       broadcastGameState();
     } else {
+      if (info.token) {
+        if (lobbySeatMemory.size > 16) lobbySeatMemory.clear();
+        lobbySeatMemory.set(info.token, pos);   // a refresh gets the same chair back
+      }
       playerMap[pos] = null;
       for (const c of Object.values(dataConns)) sendConn(c, { type:'roster', playerMap: publicPlayerMap() });
       updateLobbyList();
@@ -385,9 +545,9 @@ function onConnClosed(conn) {
   // guest: our link to the host went away
   if (dataConns['host'] !== conn) return;
   delete dataConns['host'];
-  if (leaving) return;
-  if (joined) { reconnectToHost(); return; }
-  if (pendingJoin) pendingJoin.resolve(false);
+  if (pendingJoin) pendingJoin.resolve(false);   // an attempt riding on this connection is over
+  if (leaving || replacedElsewhere) return;
+  if (joined) reconnectToHost();
 }
 
 let reconnecting = false;
@@ -405,33 +565,48 @@ async function reconnectToHost() {
       else if (peer.disconnected) { try { peer.reconnect(); } catch {} await wait(1500); }
       ok = await connectToHost(7000);
     } catch (e) { ok = false; }
-    if (!ok) await wait(2500);
+    if (ok || joinRefusal || replacedElsewhere) break;
+    await wait(2500);
   }
   reconnecting = false;
   if (ok || leaving) { hideReconnecting(); return; }
-  showReconnecting('Could not get back to the table. The host may have closed the game.', true);
+  if (replacedElsewhere) return;                 // that message is already on screen
+  showReconnecting(joinRefusal ? `Could not get back to the table: ${joinRefusal}.`
+                               : 'Could not get back to the table. The host may have closed the game.', true);
 }
 
 function showReconnecting(text, gaveUp) {
   const el = document.getElementById('reconnect-overlay');
   if (!el) return;
   document.getElementById('reconnect-text').textContent = text;
-  document.getElementById('reconnect-retry').style.display = gaveUp ? 'inline-flex' : 'none';
+  const retry = document.getElementById('reconnect-retry');
+  retry.style.display = gaveUp ? 'inline-flex' : 'none';
+  retry.textContent = 'Try again';
   document.getElementById('reconnect-spinner').style.display = gaveUp ? 'none' : 'block';
   el.classList.add('visible');
 }
 function hideReconnecting() {
   document.getElementById('reconnect-overlay')?.classList.remove('visible');
 }
-function retryReconnect() { reconnectToHost(); }
+function retryReconnect() {
+  replacedElsewhere = false;
+  startLocalMedia();     // (a no-op unless this tab had stepped aside)
+  reconnectToHost();
+}
 
 /** Leave for good: forget the seat and go back to the lobby */
 function leaveTable() {
   leaving = true;
   storeDel(sessionStorage, CLIENT_SAVE_KEY);
-  if (isHost) storeDel(localStorage, HOST_SAVE_KEY);
-  try { peer?.destroy(); } catch {}
-  location.href = location.pathname;
+  // only a game that is actually running here is given up; backing out of a
+  // lobby or the practice panel leaves any saved table resumable
+  if (isHost && G) storeDel(localStorage, HOST_SAVE_KEY);
+  const go = () => { try { peer?.destroy(); } catch {} location.href = location.pathname; };
+  if (!isHost && dataConns['host']) {
+    // tell the host we mean it, so nobody waits for us to come back
+    sendConn(dataConns['host'], { action: 'leave' });
+    setTimeout(go, 150);
+  } else go();
 }
 
 // ── HOUSE RULES ───────────────────────────────────────────────
@@ -492,6 +667,7 @@ function beginGame() {
   for (const p of POSITIONS) {
     if (!playerMap[p]) playerMap[p] = { name: BOT_NAMES[b++ % BOT_NAMES.length], bot: true };
   }
+  lobbySeatMemory.clear();
   hostStartNewGame(readHouseRules());
   for (const [pos, conn] of Object.entries(dataConns)) {
     sendConn(conn, { type:'start_game', playerMap: publicPlayerMap(), state: buildPlayerView(G, pos) });
@@ -595,13 +771,25 @@ async function resumeHostGame() {
     if (!i) { playerMap[p] = null; continue; }
     if (p === myPos) playerMap[p] = { name: i.name, peerId: myPeerId };
     // every guest starts as an absent player whose chair a computer holds
-    else if (!i.bot || i.away) playerMap[p] = { name: i.name, token: i.token, bot: true, away: true };
+    else if (!i.bot || i.away) playerMap[p] = { name: i.name, token: i.token, bot: true, away: true, awayAt: Date.now() };
     else playerMap[p] = { name: i.name, bot: true };
   }
   hostResume(s);
   enterGame();
   applyGameState(buildPlayerView(G, myPos));
   maybeScheduleBot();
+}
+
+/** Lobby: offer to pick a saved table back up (when there is one and we are free to) */
+function offerResume() {
+  const banner = document.getElementById('resume-banner');
+  const save = (lobbyBusy || peer || G || soloMode) ? null : loadHostSave();
+  if (!save) { banner.style.display = 'none'; return; }
+  const sc = save.G.scores || { ns: 0, ew: 0 };
+  document.getElementById('resume-text').textContent = save.solo
+    ? `You have a practice game in progress (hand ${save.G.roundNum}, score ${sc.ns}–${sc.ew}).`
+    : `You were hosting table ${save.room} (hand ${save.G.roundNum}, score ${sc.ns}–${sc.ew}). Your players will reconnect automatically.`;
+  banner.style.display = 'flex';
 }
 
 function discardHostSave() {
@@ -716,13 +904,13 @@ window.addEventListener('load', () => {
   }
 
   // A host who refreshed can pick the same table back up
-  const save = loadHostSave();
-  if (save) {
-    const sc = save.G.scores || { ns: 0, ew: 0 };
-    document.getElementById('resume-text').textContent = save.solo
-      ? `You have a practice game in progress (hand ${save.G.roundNum}, score ${sc.ns}–${sc.ew}).`
-      : `You were hosting table ${save.room} (hand ${save.G.roundNum}, score ${sc.ns}–${sc.ew}). Your players will reconnect automatically.`;
-    document.getElementById('resume-banner').style.display = 'flex';
+  offerResume();
+
+  // one-off message left by the page we came from (e.g. removed by the host)
+  const flash = storeGet(sessionStorage, FLASH_KEY);
+  if (flash) {
+    storeDel(sessionStorage, FLASH_KEY);
+    setStatus('join', '⚠ ' + String(flash).slice(0, 160));
   }
 
   // A guest who refreshed goes straight back to their chair
@@ -738,11 +926,13 @@ window.addEventListener('load', () => {
 /** Cancel an automatic rejoin and forget the seat */
 function cancelRejoin() {
   leaving = true;
+  joinAttempt++;             // a join still waiting for its peer must not carry on
   storeDel(sessionStorage, CLIENT_SAVE_KEY);
   document.getElementById('rejoin-banner').style.display = 'none';
   resetLobbyConnection();
   leaving = false;
   setStatus('join', '');
+  offerResume();
 }
 
 // Never lose the last move to a refresh: write the pending save on the way out

@@ -1099,6 +1099,7 @@ const ACTIONS = {
   togglePref: arg => togglePref(arg),
   benchSeat: arg => benchSeat(arg),
   unbench: () => unbench(),
+  answerKnock: arg => answerKnock(arg),
 };
 
 document.addEventListener('click', e => {
@@ -1123,11 +1124,14 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Tab') {
     const modal = [...document.querySelectorAll('.modal.visible')].pop();
     if (!modal) return;
-    const items = [...modal.querySelectorAll('button, [href], input, select, [tabindex]:not([tabindex="-1"])')]
+    // (the host's "let them in?" bar sits above every dialog and stays reachable)
+    const bar = $('knock-bar');
+    const items = [...bar.querySelectorAll('button'),
+                   ...modal.querySelectorAll('button, [href], input, select, [tabindex]:not([tabindex="-1"])')]
       .filter(x => !x.disabled && x.offsetParent !== null);
     if (!items.length) return;
     const first = items[0], last = items[items.length - 1];
-    if (!modal.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    if (!modal.contains(document.activeElement) && !bar.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
     else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     return;

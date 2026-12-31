@@ -38,8 +38,13 @@ computer, so any number of people from one to four can play.
 ### When someone drops
 
 - A guest who refreshes, closes the tab or loses signal is put back in
-  their seat automatically when they return. Meanwhile the computer plays
-  their cards so the hand keeps moving.
+  their seat automatically when they return. The computer gives them about
+  fifteen seconds, then plays their cards so the hand keeps moving.
+- A seat belongs to the browser tab that took it. Anyone else who turns up
+  with the room code once a game is under way — a latecomer, or a player
+  coming back on a different phone — waits while the host is asked whether
+  to seat them, and in whose place (an absent player or a computer). Until
+  the host says yes they see nothing of the game.
 - If the **host** refreshes or their browser restarts, the page offers
   **Resume game**: the table reopens under the same room code and the
   guests reconnect on their own. A saved game is kept for six hours.
@@ -137,7 +142,7 @@ npm test                         # everything below, in order
 | `npm run lint` | The scripts share one global scope; this catches undefined and doubly-declared names across files |
 | `npm run test:sim` | Rules, meld and scoring against hand-built cases and an independent scorekeeper, then hundreds of full computer-played games under every rule set (`node tests/sim.test.mjs 2000` for more) |
 | `npm run test:e2e` | A practice game in a real browser: mouse, keyboard only, touch on a phone, every rule variant, resume after reload, small screens |
-| `npm run test:multi` | A four-seat table in one browser over a stand-in network: lobby, a full hand with a check that no seat is ever sent another's cards, forged and malformed messages, refreshes, silent drops, host resume, play again |
+| `npm run test:multi` | A four-seat table in one browser over a stand-in network: lobby, a full hand with a check that no seat is ever sent another's cards, forged and malformed messages, strangers and latecomers, refreshes, the same seat in two tabs, silent drops, host resume, play again |
 | `npm run test:real` | The real PeerJS and WebRTC stack against a local PeerServer with a fake camera: video mesh, bitrate caps, reconnects |
 | `node tests/arena.mjs --b old-bots.js` | Plays the current computer players against another version on mirrored deals, to measure whether a change made them stronger |
 

@@ -112,7 +112,10 @@ async function visiblePoint(page, key) {
 /** Activate a card in my hand the way a human would */
 export async function activateCard(page, key, how = 'script') {
   if (how === 'mouse' || how === 'touch') {
-    const pt = await visiblePoint(page, key);
+    // a card still gliding into the fan can be covered for a moment: a person
+    // would wait for it to land, so the pointer does too
+    let pt = null;
+    for (let tries = 0; tries < 30 && !(pt = await visiblePoint(page, key)); tries++) await page.waitForTimeout(100);
     if (!pt) throw new Error(`card ${key} has no reachable point`);
     if (how === 'mouse') { await page.mouse.move(pt.x, pt.y); await page.waitForTimeout(160); await page.mouse.click(pt.x, pt.y); }
     else await page.touchscreen.tap(pt.x, pt.y);
