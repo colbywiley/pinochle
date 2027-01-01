@@ -123,6 +123,9 @@ function meldOf(cards, trump) { return calcMeld(cards, trump).score; }
   assertEq(show([C('A','S'),C('10','S'),C('K','S'),C('Q','S'),C('J','S'),C('K','S',1),C('Q','S',1)], 'S'),
     '10S AS JS KS KS QS QS', 'a run and a royal marriage use separate kings and queens');
   assertEq(show([C('9','C'),C('9','C',1),C('A','H')], 'C'), '9C 9C', 'each dix is laid');
+  assertEq(show([0, 1].flatMap(i => ['A','10','K','Q','J'].map(r => C(r, 'S', i))), 'S'),
+    '10S 10S AS AS JS JS KS KS QS QS', 'a double run lays all ten cards');
+  assertEq(show(SUITS.flatMap(s => [C('A', s, 0), C('A', s, 1)]), 'S'), 'AC AC AD AD AH AH AS AS', 'double aces lay all eight');
   assertEq(show([C('A','H'),C('10','D')], 'C'), '', 'no meld lays nothing');
 
   let seed = 20240607;

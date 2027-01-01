@@ -236,6 +236,10 @@ const CASES = {
     if (eyed.eye !== suit || !eyed.lifted) fail(`pointing at a suit does not lift its cards: ${JSON.stringify(eyed)}`);
     else ok('pointing at a suit in the picker lifts those cards out of the hand');
     await page.mouse.move(5, 5);
+    // Name the suit at the far end of my hand: the driver sends back the three
+    // cards at the front of it, so some trump is always left to look at below.
+    const keep = await page.evaluate(() => [...document.querySelectorAll('.anim-card.my-card')].at(-1).dataset.key.slice(-2, -1));
+    await page.click(`.trump-btn[data-suit="${keep}"]`);
 
     // on to the meld: partner passes face down, I send three back unseen
     ({ s } = await playUntil(page, s => s.phase === 'meld' || s.roundModal, { bid: 'min' }));
@@ -246,10 +250,22 @@ const CASES = {
       raised: document.querySelectorAll('.anim-card.my-card.raised-anim').length,
       marked: [...document.querySelectorAll('.anim-card.my-card.received-anim')].map(e => e.dataset.key).sort().join(),
       passed: [...V.passedIds].sort().join(), n: V.rules.passCount,
-      lift: (() => { const e = document.querySelector('.anim-card.my-card.raised-anim .anim-card-inner'); return e ? new DOMMatrix(getComputedStyle(e).transform).m42 : 0; })(),
+      staged: document.getElementById('meld-board').classList.contains('reveal') &&
+              [...document.querySelectorAll('#meld-board .spread-total')].some(x => getComputedStyle(x).visibility === 'hidden'),
     }));
-    if (fresh.raised !== fresh.n || fresh.marked !== fresh.passed) fail(`the cards I was passed are not raised and marked: ${JSON.stringify(fresh)}`);
+    await page.waitForTimeout(450);                                            // (the lift is a 0.34 s transition)
+    fresh.lift = await page.evaluate(() => { const e = document.querySelector('.anim-card.my-card.raised-anim .anim-card-inner');
+      return e ? new DOMMatrix(getComputedStyle(e).transform).m42 / e.offsetHeight : 0; });
+    if (fresh.raised !== fresh.n || fresh.marked !== fresh.passed || !(fresh.lift < -0.15)) fail(`the cards I was passed are not raised and marked: ${JSON.stringify(fresh)}`);
     else ok(`no peek: once the exchange is over the ${fresh.n} new cards stand up out of the hand, marked NEW`);
+    if (!fresh.staged) fail('the meld is all on the table at once instead of being laid down player by player');
+
+    // (nothing else redraws my hand during the meld, so only the 4.5 s timer can lower the new cards:
+    // this has to be read before the screen is resized below, which lays the hand out afresh)
+    await page.waitForTimeout(Math.max(0, 5200 - (Date.now() - meldAt)));
+    const settled = await page.evaluate(() => ({ raised: document.querySelectorAll('.raised-anim').length, marked: document.querySelectorAll('.received-anim').length }));
+    if (settled.raised || settled.marked !== fresh.n) fail(`new cards should settle back but keep their mark: ${JSON.stringify(settled)}`);
+    else ok('after a few seconds the new cards settle back into the hand, still marked');
 
     // the recital: one player at a time, until everything is on the table
     await page.waitForFunction(() => [...document.querySelectorAll('#meld-board .spread-total, #meld-note')]
@@ -285,10 +301,24 @@ const CASES = {
     else ok('the meld stays on the table until I am ready');
     await atEachSize('meld-board', 'the meld leaves my own hand in view');
 
-    await page.waitForTimeout(Math.max(0, 5200 - (Date.now() - meldAt)));     // (the new cards stand for 4.5 s)
-    const settled = await page.evaluate(() => ({ raised: document.querySelectorAll('.raised-anim').length, marked: document.querySelectorAll('.received-anim').length }));
-    if (settled.raised || settled.marked !== fresh.n) fail(`new cards should settle back but keep their mark: ${JSON.stringify(settled)}`);
-    else ok('after a few seconds the new cards settle back into the hand, still marked');
+    // when the meld has to scroll (squeezed here so that it must, whatever was dealt): the way on stays
+    // in reach at the bottom, and a board put away scrolled down comes back at the top, as at the next hand
+    const scrolled = await page.evaluate(() => {
+      const board = document.getElementById('meld-board'), btn = document.getElementById('meld-ready-btn');
+      board.style.maxHeight = '170px';
+      board.scrollTop = board.scrollHeight;
+      const b = btn.getBoundingClientRect();
+      const r = { room: board.scrollHeight - board.clientHeight, at: board.scrollTop,
+        hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) === btn,
+        over: +getComputedStyle(document.getElementById('hint-pill')).zIndex > +getComputedStyle(board).zIndex };
+      hideMeldBoard(); renderMeldBoard();
+      r.again = board.classList.contains('visible') ? board.scrollTop : -1;
+      board.style.maxHeight = '';
+      return r;
+    });
+    if (!(scrolled.room > 20) || !(scrolled.at > 20)) fail(`could not scroll the meld to test it: ${JSON.stringify(scrolled)}`);
+    else if (!scrolled.hit || scrolled.again !== 0 || !scrolled.over) fail(`a scrolled meld loses its way on: ${JSON.stringify(scrolled)}`);
+    else ok('scrolled to the bottom, "Ready to Play" is still in reach; put away and laid out again, the meld opens at the top');
 
     const trump = await page.evaluate(() => {
       const mine = [...document.querySelectorAll('.anim-card.my-card')];
@@ -307,21 +337,34 @@ const CASES = {
     await page.waitForFunction(() => V.phase === 'playing' && !document.getElementById('meld-board').classList.contains('visible'), null, { timeout: 8000 })
       .then(() => ok('Ready clears the meld away and play begins'), () => fail('play did not begin after Ready'));
 
+    // I won the bid, so I lead: one of the new cards, which must lose its mark on the table
+    await activateCard(page, await page.evaluate(() => V.passedIds[0]));
+
     // play the hand out: shaded cards stay solid, and a played card carries no hand markings
-    let shaded = 0, marks = 0, seeThrough = 0;
+    let shaded = 0, lowered = 0, marks = 0, stale = 0, seeThrough = 0;
     await playUntil(page, async s => {
-      const r = await page.evaluate(() => ({
-        shaded: [...document.querySelectorAll('.anim-card.my-card.disabled-anim .anim-card-front')].filter(f => getComputedStyle(f).filter.includes('brightness')).length,
-        marks: document.querySelectorAll('.trick-card-anim.trump-suit, .trick-card-anim.received-anim, .trick-card-anim.raised-anim').length }));
-      shaded += r.shaded; marks += r.marks;
+      const r = await page.evaluate(() => {
+        const off = [...document.querySelectorAll('.anim-card.my-card.disabled-anim')];
+        return {
+          shaded: off.filter(c => getComputedStyle(c.querySelector('.anim-card-front')).filter.includes('brightness')).length,
+          lowered: off.filter(c => new DOMMatrix(getComputedStyle(c.querySelector('.anim-card-inner')).transform).m42 > 0).length,
+          marks: document.querySelectorAll('.trick-card-anim.trump-suit, .trick-card-anim.received-anim, .trick-card-anim.raised-anim').length,
+          // (V is ahead of the screen while a view is being animated in: only look once it has been drawn)
+          stale: !applying && V.phase === 'playing' && V.hands[myPos].length < 12 ? document.querySelectorAll('.anim-card.my-card.received-anim').length : 0,
+        };
+      });
+      shaded += r.shaded; lowered += r.lowered; marks += r.marks; stale += r.stale;
       if (r.shaded) seeThrough += await solid();
       return s.roundModal || s.overModal;
     }, { bid: 'min' });
     if (marks) fail('a card on the table still carries its trump tint or NEW mark');
-    else ok('once played, a card loses the trump tint');
+    else ok('once played, a card loses the trump tint and the NEW mark');
+    if (stale) fail('cards in my hand are still marked NEW after the first card was played');
+    else ok('the NEW marks are gone once the first card is played');
     if (!shaded) fail('no unplayable card was ever shaded');
     else if (seeThrough) fail('a shaded card is see-through or has an overlay');
-    else ok('cards that cannot be played are shaded but solid: nothing shows through, nothing is laid over them');
+    else if (!lowered) fail('shaded cards do not sit lower in the hand');
+    else ok('cards that cannot be played are shaded, sit a little lower, and stay solid: nothing shows through, nothing is laid over them');
     if (errors.length) fail('page errors: ' + errors.join(' | '));
     await context.close();
   },

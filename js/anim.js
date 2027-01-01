@@ -539,7 +539,7 @@ async function animShuffle() {
     h.innerHTML = `<div class="ac-back-pattern"></div>`;
     return h;
   };
-  for (let r = 0; r < 3; r++) {
+  for (let r = 0; r < 3 && animScale(); r++) {      // (a tab hidden mid-shuffle stops riffling)
     const left = half(), right = half();
     pile.replaceChildren(left, right);
     const opt = { duration: 220 * animScale(), easing: 'ease-in-out' };

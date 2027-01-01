@@ -466,13 +466,15 @@ await solo.close();
 
 console.log('\n── the host leaves ──');
 const guest = (await late.evaluate(() => joined).catch(() => false)) ? late : bob;
+// (this browser has no camera, so the guest is handed a stand-in: whether it gets switched off can then be seen)
+await guest.evaluate(() => { localStream = { getTracks: () => [{ stop() { window.__camStopped = true; } }], getAudioTracks: () => [], getVideoTracks: () => [] }; });
 await alice.evaluate(() => leaveTable());      // ("this closes the table for everyone" is answered yes by the dialog handler)
 await guest.waitForFunction(() => document.getElementById('reconnect-overlay').classList.contains('visible') &&
   /host has closed this table/.test(document.getElementById('reconnect-text').textContent), null, { timeout: 8000 })
   .then(() => ok('when the host leaves, the guests are told the table has closed'), () => fail('a guest was not told that the host closed the table'));
 await guest.waitForTimeout(4000);
 r = await guest.evaluate(() => ({ reconnecting, text: document.getElementById('reconnect-text').textContent,
-  btn: document.getElementById('reconnect-retry').textContent, saved: sessionStorage.getItem('pinochle-client'), cam: localStream === null }));
+  btn: document.getElementById('reconnect-retry').textContent, saved: sessionStorage.getItem('pinochle-client'), cam: localStream === null && window.__camStopped === true }));
 check(!r.reconnecting && /closed/.test(r.text) && r.btn === 'Back to the lobby' && r.saved === null && r.cam,
   'and they stop trying to get back to it', `guest after the host left: ${JSON.stringify(r)}`);
 

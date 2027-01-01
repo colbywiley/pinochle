@@ -219,6 +219,7 @@ function hostResume(save) {
   logSeq = save.logSeq || hostLogLines.reduce((m, l) => Math.max(m, l.seq || 0), 0);
   if (!G.history) G.history = [];
   if (!G.trickHistory) G.trickHistory = [];
+  if (G.phase === 'meld' && !G.meldCards) computeMelds(G);   // (a save from before meld was laid out on the table)
   if (G.phase === 'meld') enterMeld();
   hostLog(soloMode ? 'Game resumed' : 'Game resumed — players are reconnecting');
 }

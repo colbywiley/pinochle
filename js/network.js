@@ -214,7 +214,10 @@ async function startLocalMedia() {
   if (localStream || !navigator.mediaDevices) return;
   if (mediaAsking) {
     // one prompt at a time: wait for the open one, then see if it still applies
+    // (this request too is void if the camera was told to stop while it waited)
+    const asked = mediaGen;
     await mediaAsking;
+    if (asked !== mediaGen) return;
     return startLocalMedia();
   }
   const gen = mediaGen;
@@ -307,7 +310,6 @@ function armTune(call) {
 
 /** A remote picture arrived (or changed) for this peer */
 function onRemoteStream(peerId, stream, call) {
-  if (call) call._up = true;
   callRetries[peerId] = 0;
   remoteStreams[peerId] = stream;
   const pos = seatOfPeer(peerId);
@@ -425,7 +427,9 @@ function answerCall(call, isRetry) {
   // Both of us rang at the same moment: if each kept the other's call and
   // dropped its own, neither would be left. The lower id's call stands.
   const mine = videoCalls[call.peer];
-  if (mine && mine._outgoing && !mine._up && myPeerId && myPeerId < call.peer) {
+  // (A call of ours that they have already answered is not "the same moment":
+  // that is someone whose camera has just come on ringing back with a picture.)
+  if (mine && mine._outgoing && !mine.open && myPeerId && myPeerId < call.peer) {
     call._dropHandled = true;
     try { call.close(); } catch {}
     return;

@@ -37,6 +37,7 @@ let pendingJoin = null;  // { resolve, hold } while waiting for the host's welco
 let joinAttempt = 0;     // bumped whenever a join is started or cancelled
 let joinRefusal = '';    // why the host turned our last request down ('' = it did not)
 let replacedElsewhere = false;   // guest: this seat was opened in another tab
+let tableClosed = false;         // guest: the host ended the table (that message stays up)
 
 // Host: joiners we do not recognise once a game is under way wait here until
 // the host lets them in (id -> { conn, name, token })
@@ -229,6 +230,7 @@ function onWaitingForHost() {
 /** Guest: the host has ended the table, so there is nothing to come back to */
 function onTableClosed() {
   leaving = true;
+  tableClosed = true;
   storeDel(sessionStorage, CLIENT_SAVE_KEY);
   storeDel(sessionStorage, ASKED_KEY);
   if (pendingJoin) pendingJoin.resolve(false);
@@ -618,6 +620,7 @@ async function reconnectToHost() {
     await wait(2500);
   }
   reconnecting = false;
+  if (tableClosed) return;                       // "The host has closed this table" stays on screen
   if (ok || leaving) { hideReconnecting(); return; }
   if (replacedElsewhere) return;                 // that message is already on screen
   showReconnecting(joinRefusal ? `Could not get back to the table: ${joinRefusal}.`

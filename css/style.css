@@ -559,7 +559,8 @@ input[type=text]:focus { border-color: var(--brass); background: rgba(244,238,22
 }
 .anim-card.small .anim-card-inner { border-radius: calc(var(--ocw) * 0.09); }
 @media (hover: hover) {
-  .anim-card.my-card.legal-anim:hover .anim-card-inner { transform: translateY(-13%); }
+  /* (a card that already stands higher stays put: dropping it would take it out from under the pointer) */
+  .anim-card.my-card.legal-anim:not(.raised-anim):not(.selected-anim):hover .anim-card-inner { transform: translateY(-13%); }
 }
 .anim-card.my-card:focus-visible .anim-card-inner,
 .anim-card.my-card.armed-anim .anim-card-inner { transform: translateY(-16%); }
@@ -738,7 +739,8 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
   max-height: calc(var(--felt-bottom) - var(--north-y) - 2px);
   overflow-y: auto; overscroll-behavior: contain;
   display: none; flex-direction: column; gap: 8px;
-  padding: 10px 14px 12px;
+  --mb-pt: 10px; --mb-px: 14px;          /* its own padding, for the header that sticks to its top edge */
+  padding: var(--mb-pt) var(--mb-px) 12px;
   background: radial-gradient(ellipse at 50% 30%, #1a5a41 0%, #124232 60%, #0e3527 100%);
   border: 1px solid var(--brass-dk);
   border-radius: var(--r-lg);
@@ -746,7 +748,15 @@ body.four-color .anim-card.suit-C .anim-card-front { color: var(--card-green); }
   z-index: 56;
 }
 #meld-board.visible { display: flex; }
-.mb-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap; }
+.mb-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap;
+  /* stays put while the spreads scroll beneath it: "Ready to Play" is always in reach.
+     (Sticky offsets are measured from the board's content box, hence the negative top.) */
+  position: sticky; top: calc(-1 * var(--mb-pt)); z-index: 1;
+  margin: calc(-1 * var(--mb-pt)) calc(-1 * var(--mb-px)) -4px;
+  padding: var(--mb-pt) var(--mb-px) 4px;
+  background: #17503b; border-radius: var(--r-lg) var(--r-lg) 0 0;
+}
 #meld-title { font-family: var(--font-display); font-size: 1.12rem; font-weight: 600; color: var(--brass-lt); line-height: 1.2; }
 .mb-ready { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 #meld-wait { font-size: 0.86rem; color: var(--cream-dim); }
@@ -809,7 +819,7 @@ body.four-color .mcard.suit-C { color: var(--card-green); }
 }
 /* a phone held upright: one player to a row, scores beside the cards */
 @media (max-width: 620px) {
-  #meld-board { padding: 7px 9px 8px; gap: 5px; }
+  #meld-board { --mb-pt: 7px; --mb-px: 9px; padding: var(--mb-pt) var(--mb-px) 8px; gap: 5px; }
   #meld-spreads { grid-template-columns: minmax(0, 1fr); gap: 5px; }
   .spread { grid-template-columns: minmax(0, 1fr) minmax(118px, auto); grid-template-areas: "head head" "cards lines"; padding: 4px 9px 5px; gap: 1px 10px; }
   .spread-lines { font-size: 0.78rem; line-height: 1.25; align-self: center; }
@@ -831,7 +841,7 @@ body.four-color .mcard.suit-C { color: var(--card-green); }
 }
 /* a phone on its side: four across */
 @media (max-height: 520px) and (min-width: 621px) {
-  #meld-board { width: calc(100% - 12px); max-width: 980px; padding: 6px 10px 8px; gap: 5px; }
+  #meld-board { width: calc(100% - 12px); max-width: 980px; --mb-pt: 6px; --mb-px: 10px; padding: var(--mb-pt) var(--mb-px) 8px; gap: 5px; }
   #meld-board .btn { min-height: 34px; padding-top: 4px; padding-bottom: 4px; }
   #meld-spreads { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
   .spread { padding: 5px 8px; gap: 3px; }
@@ -854,7 +864,7 @@ body.four-color .mcard.suit-C { color: var(--card-green); }
   font-size: clamp(0.8rem, calc(var(--cw) * 0.19), 0.98rem); font-weight: 500;
   color: var(--cream-dim);
   white-space: nowrap;
-  z-index: 50;
+  z-index: 57;            /* above the meld board: a benched player's way back is in here */
 }
 #hint-pill.visible { display: flex; }
 /* narrow screens: the hint may run to two lines, growing upward from your name plate */

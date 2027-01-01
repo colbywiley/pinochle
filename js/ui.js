@@ -904,8 +904,8 @@ function renderMeldBoard() {
     const note = $('meld-note');
     note.textContent = meldNote();
     note.style.animationDelay = step ? Math.round(t) + 'ms' : '';
-    board.scrollTop = 0;
     board.classList.add('visible');
+    board.scrollTop = 0;                 // (only a box that is on show can be scrolled)
     setTimeout(() => {
       const btn = $('meld-ready-btn');
       if (btn.offsetParent && !document.querySelector('.modal.visible')) btn.focus({ preventScroll: true });
